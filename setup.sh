@@ -1,83 +1,140 @@
 #!/bin/bash
+set -euo pipefail
 
-CONFIG_FILE="mariadb.conf"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/common.sh
+source "${SCRIPT_DIR}/lib/common.sh"
 
-echo "This script creates (and re-creates) the configuration file for Your DB service"
-echo "If You already have a configuration file, just press ctrl-c before replay to the new questions."
+echo "This script creates (or re-creates) the configuration files for your MariaDB/MySQL service."
+echo "If you already have a configuration file, press Ctrl-C before answering the prompts."
+echo ""
 
-# Check and find database client binaries
-MYSQLCONNECT=$(which mysql || which mariadb)
-if [[ ! -x "$MYSQLCONNECT" ]]; then
-    echo "[ERR]: mysql/mariadb client binaries not found on Your enviroment. Quit"
+# Detect database client binaries (prefers mariadb* over deprecated mysql*)
+MYSQLCONNECT="$(find_binary mariadb mysql || true)"
+if [[ -z "$MYSQLCONNECT" ]]; then
+    log_err "Neither 'mariadb' nor 'mysql' client binary was found in PATH. Aborting."
     exit 1
 fi
-MYSQLDUMP=$(which mysqldump || which mariadb-dump)
-MYSQLANALYZE=$(which mysqlanalyze || which mariadb-analyze)
-MYSQLREPAIR=$(which mysqlrepair || which mariadb-repair)
-MYSQLOPTIMIZE=$(which mysqloptimize || which mariadb-optimize)
 
-getthecredentials() {
-    echo -n "Database User: "
-    read MYSQL_USER
-    echo -n "Database Password per $MYSQL_USER: "
-    read -s MYSQL_PASSWORD
-    printf "\n"
-    echo -n "Database Name: "
-    read DATABASE
-    echo -n "Database Host (press enter for localhost): "
-    read MYSQL_HOST
-    echo -n "Database Port (press enter for 3306): "
-    read MYSQL_PORT
-    MYSQL_HOST=${MYSQL_HOST:-"localhost"}
-    MYSQL_PORT=${MYSQL_PORT:-"3306"}
+MYSQLDUMP="$(find_binary mariadb-dump mysqldump || true)"
+if [[ -z "$MYSQLDUMP" ]]; then
+    log_warn "Neither 'mariadb-dump' nor 'mysqldump' was found. Backup and migration scripts will require it."
+fi
+
+MYSQLCHECK="$(find_binary mariadb-check mysqlcheck || true)"
+if [[ -z "$MYSQLCHECK" ]]; then
+    log_warn "Neither 'mariadb-check' nor 'mysqlcheck' was found. Post-migration table analysis will be skipped."
+fi
+
+TMP_CNF=""
+cleanup() {
+    if [[ -n "$TMP_CNF" && -f "$TMP_CNF" ]]; then
+        rm -f "$TMP_CNF"
+    fi
+}
+trap cleanup EXIT
+
+get_credentials() {
+    while true; do
+        printf 'Database User: '
+        IFS= read -r MYSQL_USER
+        if [[ -n "$MYSQL_USER" ]]; then
+            break
+        fi
+        log_warn "Database user cannot be empty."
+    done
+
+    printf 'Database Password for %s: ' "$MYSQL_USER"
+    IFS= read -r -s MYSQL_PASSWORD
+    printf '\n'
+
+    printf 'Default Database Name (leave empty for server-wide operations only): '
+    IFS= read -r DATABASE
+
+    printf 'Database Host (press Enter for localhost): '
+    IFS= read -r MYSQL_HOST
+    MYSQL_HOST="${MYSQL_HOST:-localhost}"
+
+    while true; do
+        printf 'Database Port (press Enter for 3306): '
+        IFS= read -r MYSQL_PORT
+        MYSQL_PORT="${MYSQL_PORT:-3306}"
+        if [[ "$MYSQL_PORT" =~ ^[0-9]+$ ]] && (( MYSQL_PORT >= 1 && MYSQL_PORT <= 65535 )); then
+            break
+        fi
+        log_warn "Invalid port '$MYSQL_PORT'. Enter a number between 1 and 65535."
+    done
 }
 
-savethedata() {
-    cat > "$CONFIG_FILE" <<EOF
-# MariaDB SwissKnife Configuration
-# Updated on $(date)
+save_configuration() {
+    local client_cnf="$DEFAULT_CLIENT_CNF"
+    write_client_cnf "$client_cnf" "$MYSQL_USER" "$MYSQL_PASSWORD" "$MYSQL_HOST" "$MYSQL_PORT"
 
-MYSQL_USER="$MYSQL_USER"
-MYSQL_PASSWORD="$MYSQL_PASSWORD"
-DATABASE="$DATABASE"
-MYSQL_HOST="$MYSQL_HOST"
-MYSQL_PORT="$MYSQL_PORT"
+    (
+        umask 077
+        {
+            printf '# MariaDB SwissKnife Configuration\n'
+            printf '# Updated on %s\n\n' "$(date)"
+            printf '# Client credentials option file (read via --defaults-extra-file)\n'
+            printf 'CLIENT_CNF=%q\n' "$client_cnf"
+            printf 'DATABASE=%q\n\n' "$DATABASE"
+            printf '# Binaries Paths\n'
+            printf 'MYSQLCONNECT=%q\n' "$MYSQLCONNECT"
+            printf 'MYSQLDUMP=%q\n' "$MYSQLDUMP"
+            printf 'MYSQLCHECK=%q\n\n' "$MYSQLCHECK"
+            printf '# Backup Settings\n'
+            printf 'BACKUP_DIR=%q\n' "${HOME}/db_backups"
+            printf '# Minimum number of backups to keep per database\n'
+            printf 'DB_DUMP_MIN=5\n'
+            printf '# Days after which backups beyond DB_DUMP_MIN expire\n'
+            printf 'DB_DUMP_EXPIRE=30\n\n'
+            printf '# Maintenance Settings\n'
+            printf '# Minimum fragmentation ratio (0.2 = 20%%) and data_free in bytes (100MB)\n'
+            printf 'FRAG_RATIO=0.2\n'
+            printf 'MIN_DATA_FREE=104857600\n\n'
+            printf '# Security Audit Settings\n'
+            printf 'AUDIT_DIR=%q\n' "${HOME}/db_audits"
+        } > "$CONFIG_FILE"
+        chmod 600 "$CONFIG_FILE"
+    )
 
-# Binaries Paths
-MYSQLCONNECT="$MYSQLCONNECT"
-MYSQLDUMP="$MYSQLDUMP"
-MYSQLANALYZE="$MYSQLANALYZE"
-MYSQLREPAIR="$MYSQLREPAIR"
-MYSQLOPTIMIZE="$MYSQLOPTIMIZE"
-
-BACKUP_DIR="${HOME}/db_backups"
-# How many backups keep in folder
-DB_DUMP_MIN=5
-# How many days retain a backup
-DB_DUMP_EXPIRE=30
-
-AUDIT_DIR="${HOME}/db_audits"
-EOF
-
-    chmod 600 "$CONFIG_FILE"
-    echo "[INFO]: Connection details and credentials saved in: $CONFIG_FILE"
+    log_info "Configuration saved in: $CONFIG_FILE"
+    log_info "Credentials saved (chmod 600) in: $client_cnf"
 }
 
-
-# Main
+# Main loop
 while true; do
-    getthecredentials
-    "$MYSQLCONNECT" -u "$MYSQL_USER" -p"$MYSQL_PASSWORD" -h "$MYSQL_HOST" -P "$MYSQL_PORT" -e "select 1" > /dev/null 2>&1
-    if [ "$?" -eq 0 ]; then
-        echo "[INFO]: Credentials verified: Connected."
-        savethedata
+    get_credentials
+
+    TMP_CNF="$(mktemp "${SWISSKNIFE_ROOT}/.mariadb-test.XXXXXX")"
+    write_client_cnf "$TMP_CNF" "$MYSQL_USER" "$MYSQL_PASSWORD" "$MYSQL_HOST" "$MYSQL_PORT"
+
+    CONN_OK=1
+    if ! ERR_MSG="$("$MYSQLCONNECT" --defaults-extra-file="$TMP_CNF" -e "SELECT 1" 2>&1 >/dev/null)"; then
+        CONN_OK=0
+        log_warn "Connection failed: $ERR_MSG"
+    elif [[ -n "$DATABASE" ]]; then
+        if ! ERR_MSG="$("$MYSQLCONNECT" --defaults-extra-file="$TMP_CNF" -A -D "$DATABASE" -e "SELECT 1" 2>&1 >/dev/null)"; then
+            CONN_OK=0
+            log_warn "Connected to server, but cannot access database '$DATABASE': $ERR_MSG"
+        fi
+    fi
+
+    rm -f "$TMP_CNF"
+    TMP_CNF=""
+
+    if [[ "$CONN_OK" -eq 1 ]]; then
+        log_ok "Credentials verified: Connected."
+        if [[ -z "$DATABASE" ]]; then
+            log_warn "No default database configured. Maintenance.sh and Update_Storage_Engine.sh require DATABASE to be set."
+        fi
+        save_configuration
         break
     else
-        echo "[WARN]: Connection failed. Please check your password or host."
-        echo -n "Do you want to retry? [Y/n]: "
-        read REPLY
+        printf 'Do you want to retry? [Y/n]: '
+        IFS= read -r REPLY
         if [[ "$REPLY" =~ ^[Nn]$ ]]; then
-            echo "[INFO]: Setup aborted by user."
+            log_info "Setup aborted by user."
             exit 1
         fi
     fi

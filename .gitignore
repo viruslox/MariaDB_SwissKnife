@@ -1,0 +1,10 @@
+# Local configuration & credentials (never commit!)
+mariadb.conf
+.mariadb-client.cnf
+
+# Generated dumps, reports, and logs
+*.sql
+*.sql.gz
+*.sql.tmp
+*.log
+Security_Report_*.txt

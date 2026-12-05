@@ -1,89 +1,105 @@
 # MariaDB SwissKnife
 
-A Bash suite for MariaDB/MySQL database administration, maintenance, and security auditing.
-Designed for Linux environments, it provides a centralized configuration approach to manage backups, maintenance checks, storage engine migrations, and read-only security audits.
+A comprehensive Bash suite for managing MariaDB/MySQL instances.
+Designed for **User-Space** usage (no root required), centralized configuration, and **Cron** automation.
 
-## Dependencies
+## Features
 
-* `Linux` & `Bash` (4.0+)
-* `mariadb-client` (or `mysql-client`, providing `mariadb`/`mysql`, `mariadb-dump`/`mysqldump`, and optionally `mariadb-check`/`mysqlcheck`)
-* `gzip` (optional, for compressing dumps)
-* `find` and GNU `date` (standard on Linux)
+* **Interactive Main Menu**: Single entry point (`MariaDB_SwissKnife.sh`) with self-update support (`update`).
+* **Secure Credential Handling**: Credentials are stored in `config/.mariadb-client.cnf` (`chmod 600`) and passed via `--defaults-extra-file`, never exposed in the process list (`ps aux`).
+* **Automated Backups**: Atomic logical dumps (`mariadb-dump` / `mysqldump`) with optional `gzip` compression and safe per-database retention policies.
+* **Maintenance**: Detection of missing Primary Keys and conditional `OPTIMIZE TABLE` based on fragmentation thresholds (aware of `innodb_file_per_table`).
+* **Security Audits**: Version-aware read-only audits for MariaDB and MySQL generating `0600` reports (empty passwords, anonymous users, remote `root`, wildcard privileged accounts).
+* **Storage Engine Migration**: Validated bulk engine conversion (default `InnoDB`) with mandatory verified pre-migration backup and Foreign Key safety checks.
 
-## Installation & Setup
+## Installation
 
-1. **Clone the repository:**
+1. Clone the repository:
    ```bash
    git clone https://github.com/viruslox/MariaDB_SwissKnife.git
    cd MariaDB_SwissKnife
-   chmod +x *.sh
    ```
 
-2. **Configuration:**
-   Run the setup script to detect installed binaries, verify connectivity, and store configuration locally:
+2. Run the main menu to configure your database connection:
    ```bash
-   ./setup.sh
+   ./MariaDB_SwissKnife.sh
    ```
-   * Non-secret settings (binary paths, default database, backup/audit directories, thresholds) are written to `mariadb.conf` (`chmod 600`).
-   * Credentials are stored in `.mariadb-client.cnf` (`chmod 600`) and passed to client tools via `--defaults-extra-file`, so passwords are never exposed on the command line (`ps aux`) or broken by special characters.
-   * Both files are excluded in `.gitignore`. You can also point scripts to an external configuration file using `MARIADB_SWISSKNIFE_CONF=/path/to/mariadb.conf`.
+   Select **1. Setup & Configuration** to detect binaries, verify credentials, and create `config/MariaDB_SwissKnife.conf`.
 
 ## Usage
 
-All scripts resolve their own directory automatically, so they can be executed from any working directory (including `cron`).
+### Main Menu
 
-### Backup & Retention
-
-Performs logical dumps (`mariadb-dump` / `mysqldump` with `--single-transaction --routines --triggers`). Backs up all databases accessible to the configured user (skipping `information_schema`, `performance_schema`, and `sys`), or falls back to `DATABASE` if `SHOW DATABASES` is restricted.
-
-Retention is enforced **per database**: the newest `DB_DUMP_MIN` backups of each database are always preserved regardless of age, and older backups beyond `DB_DUMP_MIN` are removed once older than `DB_DUMP_EXPIRE` days. Retention is skipped for any database whose current backup failed.
+The primary entry point is `MariaDB_SwissKnife.sh`:
 
 ```bash
-./Backup_strategy.sh
+./MariaDB_SwissKnife.sh
 ```
 
-Config: adjust `BACKUP_DIR`, `DB_DUMP_MIN` (minimum copies per DB), and `DB_DUMP_EXPIRE` (days) in `mariadb.conf`.
+From here, you can access all modules:
+* **Setup & Configuration** (`modules/Setup.sh`): Detect client binaries, verify connectivity, and write `config/MariaDB_SwissKnife.conf` + `config/.mariadb-client.cnf`.
+* **Backup Strategy** (`modules/Backup.sh`): Run logical dumps with per-database retention (`DB_DUMP_MIN`, default `5`; `DB_DUMP_EXPIRE`, default `30` days).
+* **Maintenance Tasks** (`modules/Maintenance.sh`): Check missing Primary Keys and optimize fragmented tables (`FRAG_RATIO`, default `0.2`; `MIN_DATA_FREE`, default `100MB`).
+* **Security Audit** (`modules/Security.sh`): Generate `0600` security audit reports in `audits/`.
+* **Storage Engine Migration** (`modules/StorageEngine.sh`): Convert tables to a validated engine (default `InnoDB`) after a verified pre-migration backup.
 
-### Security Audit
+### Updating
 
-Generates a `chmod 600` text report in `AUDIT_DIR` (default `~/db_audits`) checking for:
-* Active accounts with empty passwords (version-aware for MariaDB and MySQL, excluding roles, locked accounts, and socket/external auth plugins)
-* Anonymous users
-* Non-local `root` accounts
-* Wildcard-host (`%`) accounts with `SUPER` or `GRANT` privileges
+To update the tool to the latest version:
 
 ```bash
-./Security_Audit.sh
+./MariaDB_SwissKnife.sh update
 ```
 
-### Maintenance Routine
+### Automation (Cron & Non-Interactive Mode)
 
-Performs a health check on `DATABASE`:
-* **Index Check**: alerts on base tables missing Primary Keys.
-* **Defragmentation**: checks `data_free` against `MIN_DATA_FREE` (default: 100MB) and `data_free / (data_length + index_length)` against `FRAG_RATIO` (default: `0.2`), skipping InnoDB tables if `innodb_file_per_table` is `OFF`, and inspecting `OPTIMIZE TABLE` status rows for errors.
-
-```bash
-./Maintenance.sh
-```
-
-### Storage Engine Migration
-
-Converts base tables in `DATABASE` to a validated target storage engine (default: `InnoDB`). Skips tables already using the target engine, warns and asks for confirmation before migrating to non-transactional engines (such as `Aria` or `MyISAM`), requires a verified pre-migration backup in `BACKUP_DIR` before altering any table, and runs `mariadb-check --analyze` afterward.
-
-```bash
-./Update_Storage_Engine.sh
-```
-
-## Automating via Cron
-
-Since scripts locate `mariadb.conf` relative to their own path and authenticate via `--defaults-extra-file`, they can be scheduled directly via `crontab -e`:
+All modules resolve paths relative to the suite directory automatically, so they can be run directly from any working directory or scheduled via `crontab -e`:
 
 ```cron
 # Daily Backup at 02:00 AM
-0 2 * * * /path/to/MariaDB_SwissKnife/Backup_strategy.sh >> /var/log/db_backup.log 2>&1
+0 2 * * * /path/to/MariaDB_SwissKnife/modules/Backup.sh >> /path/to/MariaDB_SwissKnife/logs/backup.log 2>&1
 
 # Weekly Maintenance (Sunday at 04:00 AM)
-0 4 * * 0 /path/to/MariaDB_SwissKnife/Maintenance.sh >> /var/log/db_maint.log 2>&1
+0 4 * * 0 /path/to/MariaDB_SwissKnife/modules/Maintenance.sh >> /path/to/MariaDB_SwissKnife/logs/maintenance.log 2>&1
+```
+
+You can also point any module to an external configuration file using `MARIADB_SWISSKNIFE_CONF=/path/to/MariaDB_SwissKnife.conf`.
+
+## Running Tests
+
+```bash
+./tests/run_tests.sh
+```
+
+## Requirements
+
+* `bash` (4.0+)
+* `mariadb-client` (or `mysql-client`, providing `mariadb`/`mysql`, `mariadb-dump`/`mysqldump`, and optionally `mariadb-check`/`mysqlcheck`)
+* Standard utilities: `find`, GNU `date`, `gzip` (optional, for compressed backups), `git` (for self-update)
+
+## Directory Structure
+
+```text
+MariaDB_SwissKnife/
+├── MariaDB_SwissKnife.sh       # Main menu & CLI entrypoint
+├── modules/                    # Functional modules and shared helpers
+│   ├── common.sh
+│   ├── Setup.sh
+│   ├── Backup.sh
+│   ├── Maintenance.sh
+│   ├── Security.sh
+│   └── StorageEngine.sh
+├── tests/                      # Automated test suite
+│   ├── run_tests.sh
+│   ├── test_common_and_setup.sh
+│   ├── test_backup.sh
+│   ├── test_maintenance.sh
+│   ├── test_storage_engine.sh
+│   └── verify_security.sh
+├── config/                     # Runtime configuration & .mariadb-client.cnf (gitignored)
+├── backups/                    # Default backup destination (gitignored)
+├── audits/                     # Security audit reports (gitignored)
+└── logs/                       # Log directory (gitignored)
 ```
 
 ## License

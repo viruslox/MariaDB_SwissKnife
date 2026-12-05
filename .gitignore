@@ -1,8 +1,16 @@
-# Local configuration & credentials (never commit!)
+# Runtime configuration & secrets
+MariaDB_SwissKnife.conf
 mariadb.conf
+*.conf
 .mariadb-client.cnf
 
-# Generated dumps, reports, and logs
+# Runtime output directories
+config/
+backups/
+audits/
+logs/
+
+# Generated dumps, reports & logs
 *.sql
 *.sql.gz
 *.sql.tmp

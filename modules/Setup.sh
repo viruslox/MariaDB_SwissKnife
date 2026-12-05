@@ -2,8 +2,11 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck source=lib/common.sh
-source "${SCRIPT_DIR}/lib/common.sh"
+# shellcheck source=common.sh
+source "${SCRIPT_DIR}/common.sh"
+
+init_suite
+migrate_legacy_config
 
 echo "This script creates (or re-creates) the configuration files for your MariaDB/MySQL service."
 echo "If you already have a configuration file, press Ctrl-C before answering the prompts."
@@ -18,7 +21,7 @@ fi
 
 MYSQLDUMP="$(find_binary mariadb-dump mysqldump || true)"
 if [[ -z "$MYSQLDUMP" ]]; then
-    log_warn "Neither 'mariadb-dump' nor 'mysqldump' was found. Backup and migration scripts will require it."
+    log_warn "Neither 'mariadb-dump' nor 'mysqldump' was found. Backup and storage engine modules will require it."
 fi
 
 MYSQLCHECK="$(find_binary mariadb-check mysqlcheck || true)"
@@ -72,6 +75,7 @@ save_configuration() {
 
     (
         umask 077
+        mkdir -p "$(dirname "$CONFIG_FILE")"
         {
             printf '# MariaDB SwissKnife Configuration\n'
             printf '# Updated on %s\n\n' "$(date)"
@@ -83,7 +87,7 @@ save_configuration() {
             printf 'MYSQLDUMP=%q\n' "$MYSQLDUMP"
             printf 'MYSQLCHECK=%q\n\n' "$MYSQLCHECK"
             printf '# Backup Settings\n'
-            printf 'BACKUP_DIR=%q\n' "${HOME}/db_backups"
+            printf 'BACKUP_DIR=%q\n' "${SUITE_DIR}/backups"
             printf '# Minimum number of backups to keep per database\n'
             printf 'DB_DUMP_MIN=5\n'
             printf '# Days after which backups beyond DB_DUMP_MIN expire\n'
@@ -92,8 +96,9 @@ save_configuration() {
             printf '# Minimum fragmentation ratio (0.2 = 20%%) and data_free in bytes (100MB)\n'
             printf 'FRAG_RATIO=0.2\n'
             printf 'MIN_DATA_FREE=104857600\n\n'
-            printf '# Security Audit Settings\n'
-            printf 'AUDIT_DIR=%q\n' "${HOME}/db_audits"
+            printf '# Security Audit & Logs Settings\n'
+            printf 'AUDIT_DIR=%q\n' "${SUITE_DIR}/audits"
+            printf 'LOG_DIR=%q\n' "${SUITE_DIR}/logs"
         } > "$CONFIG_FILE"
         chmod 600 "$CONFIG_FILE"
     )
@@ -106,7 +111,7 @@ save_configuration() {
 while true; do
     get_credentials
 
-    TMP_CNF="$(mktemp "${SWISSKNIFE_ROOT}/.mariadb-test.XXXXXX")"
+    TMP_CNF="$(mktemp "${SUITE_DIR}/config/.mariadb-test.XXXXXX")"
     write_client_cnf "$TMP_CNF" "$MYSQL_USER" "$MYSQL_PASSWORD" "$MYSQL_HOST" "$MYSQL_PORT"
 
     CONN_OK=1
@@ -126,7 +131,7 @@ while true; do
     if [[ "$CONN_OK" -eq 1 ]]; then
         log_ok "Credentials verified: Connected."
         if [[ -z "$DATABASE" ]]; then
-            log_warn "No default database configured. Maintenance.sh and Update_Storage_Engine.sh require DATABASE to be set."
+            log_warn "No default database configured. modules/Maintenance.sh and modules/StorageEngine.sh require DATABASE to be set."
         fi
         save_configuration
         break

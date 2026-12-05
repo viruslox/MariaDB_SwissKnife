@@ -2,8 +2,8 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck source=lib/common.sh
-source "${SCRIPT_DIR}/lib/common.sh"
+# shellcheck source=common.sh
+source "${SCRIPT_DIR}/common.sh"
 
 echo "This script identifies performance risks (tables without Primary Keys) and performs conditional optimization based on fragmentation heuristics."
 
@@ -11,7 +11,7 @@ load_config
 require_binaries MYSQLCONNECT
 
 if [[ -z "$DATABASE" ]]; then
-    log_err "DATABASE is not configured in '$CONFIG_FILE'. Re-run setup.sh and specify a target database."
+    log_err "DATABASE is not configured in '$CONFIG_FILE'. Re-run modules/Setup.sh and specify a target database."
     exit 1
 fi
 

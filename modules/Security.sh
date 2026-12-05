@@ -2,8 +2,8 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck source=lib/common.sh
-source "${SCRIPT_DIR}/lib/common.sh"
+# shellcheck source=common.sh
+source "${SCRIPT_DIR}/common.sh"
 
 echo "This script performs a read-only security audit on MariaDB/MySQL users and privileges."
 
@@ -68,7 +68,7 @@ if [[ -n "${USER_COLS[is_role]:-}" ]]; then
     PWD_CONDITIONS+=("COALESCE(is_role, 'N') <> 'Y'")
 fi
 
-EMPTY_PWD_WHERE="$(IFS=' '; printf '%s' "${PWD_CONDITIONS[0]}")"
+EMPTY_PWD_WHERE="${PWD_CONDITIONS[0]}"
 for (( i=1; i<${#PWD_CONDITIONS[@]}; i++ )); do
     EMPTY_PWD_WHERE+=" AND ${PWD_CONDITIONS[$i]}"
 done

@@ -2,8 +2,8 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck source=lib/common.sh
-source "${SCRIPT_DIR}/lib/common.sh"
+# shellcheck source=common.sh
+source "${SCRIPT_DIR}/common.sh"
 
 echo "This script performs a bulk storage engine migration for the configured database."
 echo "Includes a verified pre-run backup and post-migration statistics analysis."
@@ -12,7 +12,7 @@ load_config
 require_binaries MYSQLCONNECT MYSQLDUMP
 
 if [[ -z "$DATABASE" ]]; then
-    log_err "DATABASE is not configured in '$CONFIG_FILE'. Re-run setup.sh and specify a target database."
+    log_err "DATABASE is not configured in '$CONFIG_FILE'. Re-run modules/Setup.sh and specify a target database."
     exit 1
 fi
 
@@ -72,7 +72,7 @@ if [[ "${ENGINE_TRANSACTIONS[$REQ_LOWER]}" != "YES" ]]; then
     if [[ "$FK_COUNT" =~ ^[0-9]+$ ]] && (( FK_COUNT > 0 )); then
         log_warn "Database '$DATABASE' currently has ${FK_COUNT} Foreign Key constraint(s) that may block or break migration!"
     fi
-    log_warn "Note: Backup_strategy.sh uses --single-transaction, which only guarantees consistent dumps on transactional engines (e.g. InnoDB)."
+    log_warn "Note: modules/Backup.sh uses --single-transaction, which only guarantees consistent dumps on transactional engines (e.g. InnoDB)."
     printf "Are you sure you want to migrate '%s' to '%s'? [y/N]: " "$DATABASE" "$TARGET_ENGINE"
     IFS= read -r CONFIRM
     if [[ ! "$CONFIRM" =~ ^[Yy]$ ]]; then

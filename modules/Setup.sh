@@ -8,8 +8,54 @@ source "${SCRIPT_DIR}/common.sh"
 init_suite
 migrate_legacy_config
 
-echo "This script creates (or re-creates) the configuration files for your MariaDB/MySQL service."
-echo "If you already have a configuration file, press Ctrl-C before answering the prompts."
+# Preserve existing custom settings when re-running Setup.sh
+EXISTING_DATABASE=""
+EXISTING_BACKUP_DIR="${SUITE_DIR}/backups"
+EXISTING_AUDIT_DIR="${SUITE_DIR}/audits"
+EXISTING_LOG_DIR="${SUITE_DIR}/logs"
+EXISTING_DB_DUMP_MIN="5"
+EXISTING_DB_DUMP_EXPIRE="30"
+EXISTING_BACKUP_INCLUDE_MYSQL_DB="false"
+EXISTING_FRAG_RATIO="0.2"
+EXISTING_MIN_DATA_FREE="104857600"
+EXISTING_OPTIMIZE_LOCAL="false"
+EXISTING_CLIENT_CNF="$DEFAULT_CLIENT_CNF"
+
+EXISTING_USER=""
+EXISTING_HOST="localhost"
+EXISTING_PORT="3306"
+EXISTING_SOCKET=""
+
+if [[ -f "$CONFIG_FILE" ]]; then
+    check_file_security "$CONFIG_FILE" false
+    # shellcheck disable=SC1090
+    source "$CONFIG_FILE"
+    EXISTING_DATABASE="${DATABASE:-}"
+    EXISTING_BACKUP_DIR="${BACKUP_DIR:-$EXISTING_BACKUP_DIR}"
+    EXISTING_AUDIT_DIR="${AUDIT_DIR:-$EXISTING_AUDIT_DIR}"
+    EXISTING_LOG_DIR="${LOG_DIR:-$EXISTING_LOG_DIR}"
+    EXISTING_DB_DUMP_MIN="${DB_DUMP_MIN:-$EXISTING_DB_DUMP_MIN}"
+    EXISTING_DB_DUMP_EXPIRE="${DB_DUMP_EXPIRE:-$EXISTING_DB_DUMP_EXPIRE}"
+    EXISTING_BACKUP_INCLUDE_MYSQL_DB="${BACKUP_INCLUDE_MYSQL_DB:-$EXISTING_BACKUP_INCLUDE_MYSQL_DB}"
+    EXISTING_FRAG_RATIO="${FRAG_RATIO:-$EXISTING_FRAG_RATIO}"
+    EXISTING_MIN_DATA_FREE="${MIN_DATA_FREE:-$EXISTING_MIN_DATA_FREE}"
+    EXISTING_OPTIMIZE_LOCAL="${OPTIMIZE_LOCAL:-$EXISTING_OPTIMIZE_LOCAL}"
+    EXISTING_CLIENT_CNF="${CLIENT_CNF:-$DEFAULT_CLIENT_CNF}"
+
+    if [[ -f "$EXISTING_CLIENT_CNF" ]]; then
+        EXISTING_USER="$(read_cnf_value "$EXISTING_CLIENT_CNF" user || true)"
+        EXISTING_HOST="$(read_cnf_value "$EXISTING_CLIENT_CNF" host || echo "localhost")"
+        EXISTING_PORT="$(read_cnf_value "$EXISTING_CLIENT_CNF" port || echo "3306")"
+        EXISTING_SOCKET="$(read_cnf_value "$EXISTING_CLIENT_CNF" socket || true)"
+    fi
+fi
+
+LOG_DIR="$EXISTING_LOG_DIR"
+init_module_log "setup"
+
+echo "This script creates (or updates) the configuration files for your MariaDB/MySQL service."
+echo "Existing custom settings (retention, paths, thresholds) will be preserved."
+echo "Press Ctrl-C or Ctrl-D at any prompt to cancel."
 echo ""
 
 # Detect database client binaries (prefers mariadb* over deprecated mysql*)
@@ -39,39 +85,58 @@ trap cleanup EXIT
 
 get_credentials() {
     while true; do
-        printf 'Database User: '
-        IFS= read -r MYSQL_USER
+        if [[ -n "$EXISTING_USER" ]]; then
+            read_prompt "Database User (press Enter for '${EXISTING_USER}'): " MYSQL_USER
+            MYSQL_USER="${MYSQL_USER:-$EXISTING_USER}"
+        else
+            read_prompt "Database User: " MYSQL_USER
+        fi
         if [[ -n "$MYSQL_USER" ]]; then
             break
         fi
         log_warn "Database user cannot be empty."
     done
 
-    printf 'Database Password for %s: ' "$MYSQL_USER"
-    IFS= read -r -s MYSQL_PASSWORD
-    printf '\n'
+    read_prompt "Database Password for ${MYSQL_USER}: " MYSQL_PASSWORD true
 
-    printf 'Default Database Name (leave empty for server-wide operations only): '
-    IFS= read -r DATABASE
+    if [[ -n "$EXISTING_DATABASE" ]]; then
+        read_prompt "Default Database Name (press Enter for '${EXISTING_DATABASE}', '-' to clear): " DATABASE
+        if [[ "$DATABASE" == "-" ]]; then
+            DATABASE=""
+        else
+            DATABASE="${DATABASE:-$EXISTING_DATABASE}"
+        fi
+    else
+        read_prompt "Default Database Name (leave empty for server-wide operations only): " DATABASE
+    fi
 
-    printf 'Database Host (press Enter for localhost): '
-    IFS= read -r MYSQL_HOST
-    MYSQL_HOST="${MYSQL_HOST:-localhost}"
+    read_prompt "Database Host (press Enter for '${EXISTING_HOST}'): " MYSQL_HOST
+    MYSQL_HOST="${MYSQL_HOST:-$EXISTING_HOST}"
 
     while true; do
-        printf 'Database Port (press Enter for 3306): '
-        IFS= read -r MYSQL_PORT
-        MYSQL_PORT="${MYSQL_PORT:-3306}"
+        read_prompt "Database Port (press Enter for '${EXISTING_PORT}'): " MYSQL_PORT
+        MYSQL_PORT="${MYSQL_PORT:-$EXISTING_PORT}"
         if [[ "$MYSQL_PORT" =~ ^[0-9]+$ ]] && (( MYSQL_PORT >= 1 && MYSQL_PORT <= 65535 )); then
             break
         fi
         log_warn "Invalid port '$MYSQL_PORT'. Enter a number between 1 and 65535."
     done
+
+    if [[ -n "$EXISTING_SOCKET" ]]; then
+        read_prompt "Unix Socket Path (press Enter for '${EXISTING_SOCKET}', '-' for default): " MYSQL_SOCKET
+        if [[ "$MYSQL_SOCKET" == "-" ]]; then
+            MYSQL_SOCKET=""
+        else
+            MYSQL_SOCKET="${MYSQL_SOCKET:-$EXISTING_SOCKET}"
+        fi
+    else
+        read_prompt "Unix Socket Path (optional, press Enter for client default): " MYSQL_SOCKET
+    fi
 }
 
 save_configuration() {
     local client_cnf="$DEFAULT_CLIENT_CNF"
-    write_client_cnf "$client_cnf" "$MYSQL_USER" "$MYSQL_PASSWORD" "$MYSQL_HOST" "$MYSQL_PORT"
+    write_client_cnf "$client_cnf" "$MYSQL_USER" "$MYSQL_PASSWORD" "$MYSQL_HOST" "$MYSQL_PORT" "$MYSQL_SOCKET"
 
     (
         umask 077
@@ -79,7 +144,7 @@ save_configuration() {
         {
             printf '# MariaDB SwissKnife Configuration\n'
             printf '# Updated on %s\n\n' "$(date)"
-            printf '# Client credentials option file (read via --defaults-extra-file)\n'
+            printf '# Client credentials option file (read via --defaults-file)\n'
             printf 'CLIENT_CNF=%q\n' "$client_cnf"
             printf 'DATABASE=%q\n\n' "$DATABASE"
             printf '# Binaries Paths\n'
@@ -87,18 +152,22 @@ save_configuration() {
             printf 'MYSQLDUMP=%q\n' "$MYSQLDUMP"
             printf 'MYSQLCHECK=%q\n\n' "$MYSQLCHECK"
             printf '# Backup Settings\n'
-            printf 'BACKUP_DIR=%q\n' "${SUITE_DIR}/backups"
+            printf 'BACKUP_DIR=%q\n' "$EXISTING_BACKUP_DIR"
             printf '# Minimum number of backups to keep per database\n'
-            printf 'DB_DUMP_MIN=5\n'
+            printf 'DB_DUMP_MIN=%q\n' "$EXISTING_DB_DUMP_MIN"
             printf '# Days after which backups beyond DB_DUMP_MIN expire\n'
-            printf 'DB_DUMP_EXPIRE=30\n\n'
+            printf 'DB_DUMP_EXPIRE=%q\n' "$EXISTING_DB_DUMP_EXPIRE"
+            printf '# Set to true to include the system mysql schema in logical dumps\n'
+            printf 'BACKUP_INCLUDE_MYSQL_DB=%q\n\n' "$EXISTING_BACKUP_INCLUDE_MYSQL_DB"
             printf '# Maintenance Settings\n'
             printf '# Minimum fragmentation ratio (0.2 = 20%%) and data_free in bytes (100MB)\n'
-            printf 'FRAG_RATIO=0.2\n'
-            printf 'MIN_DATA_FREE=104857600\n\n'
+            printf 'FRAG_RATIO=%q\n' "$EXISTING_FRAG_RATIO"
+            printf 'MIN_DATA_FREE=%q\n' "$EXISTING_MIN_DATA_FREE"
+            printf '# Set to true to run OPTIMIZE LOCAL TABLE (skip binlog replication)\n'
+            printf 'OPTIMIZE_LOCAL=%q\n\n' "$EXISTING_OPTIMIZE_LOCAL"
             printf '# Security Audit & Logs Settings\n'
-            printf 'AUDIT_DIR=%q\n' "${SUITE_DIR}/audits"
-            printf 'LOG_DIR=%q\n' "${SUITE_DIR}/logs"
+            printf 'AUDIT_DIR=%q\n' "$EXISTING_AUDIT_DIR"
+            printf 'LOG_DIR=%q\n' "$EXISTING_LOG_DIR"
         } > "$CONFIG_FILE"
         chmod 600 "$CONFIG_FILE"
     )
@@ -107,19 +176,31 @@ save_configuration() {
     log_info "Credentials saved (chmod 600) in: $client_cnf"
 }
 
+# Create temporary credentials file in config dir (or /tmp if config dir not yet writable)
+make_temp_cnf() {
+    local cfg_dir
+    cfg_dir="$(dirname "$CONFIG_FILE")"
+    ( umask 077; mkdir -p "$cfg_dir" ) 2>/dev/null || true
+    if [[ -w "$cfg_dir" ]]; then
+        ( umask 077; mktemp "${cfg_dir}/.mariadb-test.XXXXXX" )
+    else
+        ( umask 077; mktemp "${TMPDIR:-/tmp}/.mariadb-test.XXXXXX" )
+    fi
+}
+
 # Main loop
 while true; do
     get_credentials
 
-    TMP_CNF="$(mktemp "${SUITE_DIR}/config/.mariadb-test.XXXXXX")"
-    write_client_cnf "$TMP_CNF" "$MYSQL_USER" "$MYSQL_PASSWORD" "$MYSQL_HOST" "$MYSQL_PORT"
+    TMP_CNF="$(make_temp_cnf)"
+    write_client_cnf "$TMP_CNF" "$MYSQL_USER" "$MYSQL_PASSWORD" "$MYSQL_HOST" "$MYSQL_PORT" "$MYSQL_SOCKET"
 
     CONN_OK=1
-    if ! ERR_MSG="$("$MYSQLCONNECT" --defaults-extra-file="$TMP_CNF" -e "SELECT 1" 2>&1 >/dev/null)"; then
+    if ! ERR_MSG="$("$MYSQLCONNECT" --defaults-file="$TMP_CNF" -e "SELECT 1" 2>&1 >/dev/null)"; then
         CONN_OK=0
         log_warn "Connection failed: $ERR_MSG"
     elif [[ -n "$DATABASE" ]]; then
-        if ! ERR_MSG="$("$MYSQLCONNECT" --defaults-extra-file="$TMP_CNF" -A -D "$DATABASE" -e "SELECT 1" 2>&1 >/dev/null)"; then
+        if ! ERR_MSG="$("$MYSQLCONNECT" --defaults-file="$TMP_CNF" -A -D "$DATABASE" -e "SELECT 1" 2>&1 >/dev/null)"; then
             CONN_OK=0
             log_warn "Connected to server, but cannot access database '$DATABASE': $ERR_MSG"
         fi
@@ -131,13 +212,12 @@ while true; do
     if [[ "$CONN_OK" -eq 1 ]]; then
         log_ok "Credentials verified: Connected."
         if [[ -z "$DATABASE" ]]; then
-            log_warn "No default database configured. modules/Maintenance.sh and modules/StorageEngine.sh require DATABASE to be set."
+            log_warn "No default database configured. modules/Maintenance.sh and modules/StorageEngine.sh require DATABASE (or --db)."
         fi
         save_configuration
         break
     else
-        printf 'Do you want to retry? [Y/n]: '
-        IFS= read -r REPLY
+        read_prompt "Do you want to retry? [Y/n]: " REPLY
         if [[ "$REPLY" =~ ^[Nn]$ ]]; then
             log_info "Setup aborted by user."
             exit 1

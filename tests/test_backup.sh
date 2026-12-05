@@ -6,11 +6,11 @@ TMPDIR="$(mktemp -d)"
 trap 'rm -rf "$TMPDIR"' EXIT
 
 MOCK_BIN="$TMPDIR/bin"
-mkdir -p "$MOCK_BIN" "$TMPDIR/backups" "$TMPDIR/audits"
+mkdir -p "$MOCK_BIN" "$TMPDIR/backups" "$TMPDIR/audits" "$TMPDIR/logs"
 
 cat > "$MOCK_BIN/mariadb" <<'MOCK'
 #!/bin/bash
-[[ "${1:-}" == --defaults-extra-file=* ]] || exit 99
+[[ "${1:-}" == --defaults-file=* ]] || { echo "Expected --defaults-file" >&2; exit 99; }
 SQL=""
 while [[ $# -gt 0 ]]; do
     if [[ "$1" == "-e" ]]; then SQL="$2"; shift 2; else shift; fi
@@ -22,13 +22,18 @@ fi
 if [[ "$SQL" == "SELECT 1" ]]; then
     exit 0
 elif [[ "$SQL" == "SHOW DATABASES" ]]; then
-    printf 'information_schema\nperformance_schema\nsys\nappdb\nfaildb\n'
+    if [[ "${MOCK_MODE:-normal}" == "show_restricted" ]]; then
+        echo "ERROR 1227: Access denied" >&2
+        exit 1
+    fi
+    printf 'information_schema\nperformance_schema\nsys\nmysql\nappdb\nfaildb\n'
 fi
 MOCK
 
 cat > "$MOCK_BIN/mariadb-dump" <<'MOCK'
 #!/bin/bash
-[[ "${1:-}" == --defaults-extra-file=* ]] || exit 99
+[[ "${1:-}" == --defaults-file=* ]] || { echo "Expected --defaults-file" >&2; exit 99; }
+echo "DUMP_ARGS: $*" >> "${MOCK_LOG:-/dev/null}"
 DB="${*: -1}"
 if [[ "${MOCK_DUMP_FAIL_DB:-}" == "$DB" ]]; then
     echo "mysqldump: Got error 1044 for $DB" >&2
@@ -53,37 +58,68 @@ BACKUP_DIR=$(printf '%q' "$TMPDIR/backups")
 DB_DUMP_MIN=3
 DB_DUMP_EXPIRE=30
 AUDIT_DIR=$(printf '%q' "$TMPDIR/audits")
+LOG_DIR=$(printf '%q' "$TMPDIR/logs")
 EOF
 
-# Seed 5 old (>30 days) backups for both databases
-for d in 20200101 20200102 20200103 20200104 20200105; do
-    echo "old" > "$TMPDIR/backups/${d}_020000_appdb.sql.gz"
-    echo "old" > "$TMPDIR/backups/${d}_020000_faildb.sql.gz"
-done
+# Seed mixed legacy 4-digit HHMM and 6-digit HHMMSS backups from 2020 (>30 days):
+# On 20200105, 020030 MUST sort newer than legacy 0200!
+touch_old() { echo "old" > "$TMPDIR/backups/$1"; }
+touch_old "20200101_0200_appdb.sql.gz"
+touch_old "20200104_0200_appdb.sql.gz"
+touch_old "20200105_0200_appdb.sql.gz"
+touch_old "20200105_020030_appdb.sql.gz"
+touch_old "20200101_020000_faildb.sql.gz"
+touch_old "20200102_020000_faildb.sql.gz"
+touch_old "20200103_020000_faildb.sql.gz"
+touch_old "20200104_020000_faildb.sql.gz"
 
-# Run from /tmp to verify cron-safe path resolution
+MOCK_LOG="$TMPDIR/dump.log"
+: > "$MOCK_LOG"
+
+# 1. Run from /tmp (cron simulation): verifies --events, skips 'mysql', per-DB retention, HHMM vs HHMMSS ordering, failed-DB protection
 (
     cd /tmp
     set +e
-    SUITE_DIR="$TMPDIR" MARIADB_SWISSKNIFE_CONF="$TEST_CONF" MOCK_DUMP_FAIL_DB="faildb" "$REPO_DIR/modules/Backup.sh" > "$TMPDIR/bkp.out" 2>&1
+    SUITE_DIR="$TMPDIR" MARIADB_SWISSKNIFE_CONF="$TEST_CONF" MOCK_DUMP_FAIL_DB="faildb" MOCK_LOG="$MOCK_LOG" \
+        "$REPO_DIR/modules/Backup.sh" > "$TMPDIR/bkp.out" 2>&1
     RC=$?
     set -e
     [[ "$RC" -eq 1 ]] || { echo "Expected exit 1 on failed DB, got $RC"; cat "$TMPDIR/bkp.out"; exit 1; }
 )
 
-# appdb: 5 old + 1 new = 6 -> DB_DUMP_MIN=3 keeps exactly 3 newest
-APPDB_CNT="$(find "$TMPDIR/backups" -name '*_appdb.sql*' | wc -l)"
+# Verify --events passed and 'mysql' skipped by default
+grep -q -- "--events" "$MOCK_LOG" || { echo "Missing --events flag in mysqldump"; cat "$MOCK_LOG"; exit 1; }
+! grep -q -- "--databases mysql" "$MOCK_LOG" || { echo "System 'mysql' schema should be skipped by default"; exit 1; }
+
+# Verify appdb kept 3 newest: today + 20200105_020030 + 20200105_0200 (and deleted 20200104 & 20200101)
+APPDB_CNT="$(find "$TMPDIR/backups" -maxdepth 1 -name '*_appdb.sql*' | wc -l)"
 [[ "$APPDB_CNT" -eq 3 ]] || { echo "Expected 3 appdb backups, got $APPDB_CNT"; ls -la "$TMPDIR/backups"; exit 1; }
+[[ -f "$TMPDIR/backups/20200105_020030_appdb.sql.gz" ]] || { echo "20200105_020030 should be preserved over older HHMM!"; ls -la "$TMPDIR/backups"; exit 1; }
+[[ ! -f "$TMPDIR/backups/20200104_0200_appdb.sql.gz" ]] || { echo "20200104_0200 should have been deleted"; exit 1; }
 
-# faildb: failed today -> retention skipped -> all 5 old backups preserved, no broken new file
-FAILDB_CNT="$(find "$TMPDIR/backups" -name '*_faildb.sql*' | wc -l)"
-[[ "$FAILDB_CNT" -eq 5 ]] || { echo "Expected 5 faildb backups preserved, got $FAILDB_CNT"; ls -la "$TMPDIR/backups"; exit 1; }
+# Verify faildb kept all 4 old backups and left no .tmp files
+FAILDB_CNT="$(find "$TMPDIR/backups" -maxdepth 1 -name '*_faildb.sql*' | wc -l)"
+[[ "$FAILDB_CNT" -eq 4 ]] || { echo "Expected 4 faildb backups preserved, got $FAILDB_CNT"; exit 1; }
+[[ "$(find "$TMPDIR/backups" -name '*.tmp' | wc -l)" -eq 0 ]] || { echo "Orphan .tmp file left behind"; exit 1; }
 
-# Verify connection failure exits non-zero
+# Verify persistent module log written
+[[ -s "$TMPDIR/logs/backup.log" ]] || { echo "backup.log not written"; exit 1; }
+
+# 2. Verify SHOW DATABASES fallback to configured DATABASE
+: > "$MOCK_LOG"
+(
+    cd /tmp
+    SUITE_DIR="$TMPDIR" MARIADB_SWISSKNIFE_CONF="$TEST_CONF" MOCK_MODE="show_restricted" MOCK_LOG="$MOCK_LOG" \
+        "$REPO_DIR/modules/Backup.sh" > "$TMPDIR/bkp_fb.out" 2>&1
+)
+grep -q -- "--databases appdb" "$MOCK_LOG" || { echo "Expected fallback dump of appdb"; cat "$MOCK_LOG"; exit 1; }
+
+# 3. Verify connection failure exits non-zero
 (
     cd /tmp
     set +e
-    SUITE_DIR="$TMPDIR" MARIADB_SWISSKNIFE_CONF="$TEST_CONF" MOCK_MODE="conn_fail" "$REPO_DIR/modules/Backup.sh" > "$TMPDIR/bkp2.out" 2>&1
+    SUITE_DIR="$TMPDIR" MARIADB_SWISSKNIFE_CONF="$TEST_CONF" MOCK_MODE="conn_fail" \
+        "$REPO_DIR/modules/Backup.sh" > "$TMPDIR/bkp2.out" 2>&1
     RC=$?
     set -e
     [[ "$RC" -eq 1 ]] || { echo "Expected exit 1 on conn_fail, got $RC"; exit 1; }

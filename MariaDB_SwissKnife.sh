@@ -6,13 +6,16 @@ set -uo pipefail
 INSTALL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MODULES_DIR="${INSTALL_DIR}/modules"
 
+# shellcheck source=modules/common.sh
+source "${MODULES_DIR}/common.sh"
+
 usage() {
     cat <<EOF
 Usage: $(basename "$0") [command]
 
 Commands:
   (none)     Launch the interactive main menu
-  update     Update MariaDB SwissKnife via git pull
+  update     Update MariaDB SwissKnife via git pull (--ff-only)
   -h, --help Show this help message
 EOF
 }
@@ -24,27 +27,27 @@ case "${1:-}" in
         exit 0
         ;;
     update)
-        echo "[INFO]: Updating MariaDB SwissKnife..."
+        log_info "Updating MariaDB SwissKnife..."
         if ! command -v git >/dev/null 2>&1; then
-            echo "[ERR]: 'git' is not installed. Please install git." >&2
+            log_err "'git' is not installed. Please install git."
             exit 1
         fi
         if [[ ! -d "${INSTALL_DIR}/.git" ]]; then
-            echo "[ERR]: '${INSTALL_DIR}' is not a git repository. Cannot auto-update." >&2
+            log_err "'${INSTALL_DIR}' is not a git repository. Cannot auto-update."
             exit 1
         fi
-        if git -C "$INSTALL_DIR" pull; then
-            echo "[SUCCESS]: Update completed successfully."
+        if git -C "$INSTALL_DIR" pull --ff-only; then
+            log_success "Update completed successfully."
             exit 0
         else
-            echo "[ERR]: Update failed. Please check your internet connection or git configuration." >&2
+            log_err "Update failed (check connectivity, local modifications, or git configuration)."
             exit 1
         fi
         ;;
     "")
         ;;
     *)
-        echo "[ERR]: Unknown command '$1'." >&2
+        log_err "Unknown command '$1'."
         usage >&2
         exit 1
         ;;
@@ -53,7 +56,7 @@ esac
 run_module() {
     local MOD_SCRIPT="${MODULES_DIR}/$1"
     if [[ ! -f "$MOD_SCRIPT" ]]; then
-        echo "[ERR]: Module not found: $MOD_SCRIPT" >&2
+        log_err "Module not found: $MOD_SCRIPT"
         return 1
     fi
     if [[ -x "$MOD_SCRIPT" ]]; then
@@ -92,7 +95,7 @@ while true; do
             exit 0
             ;;
         *)
-            echo "[ERR]: Invalid option '$CHOICE'."
+            log_err "Invalid option '$CHOICE'."
             ;;
     esac
 

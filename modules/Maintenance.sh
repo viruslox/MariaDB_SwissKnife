@@ -5,14 +5,67 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=common.sh
 source "${SCRIPT_DIR}/common.sh"
 
+usage() {
+    cat <<EOF
+Usage: $(basename "$0") [options]
+
+Options:
+  --db <name>   Override target database (also configurable via TARGET_DB env var)
+  --dry-run     Analyze missing Primary Keys and fragmentation without running OPTIMIZE TABLE
+  --local       Run OPTIMIZE LOCAL TABLE (skip binlog replication to avoid replica lag)
+  -h, --help    Show this help message
+EOF
+}
+
+CLI_DB=""
+DRY_RUN="${DRY_RUN:-false}"
+CLI_LOCAL=""
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --db)
+            if [[ $# -lt 2 || -z "$2" ]]; then
+                log_err "Option '--db' requires a database name."
+                exit 1
+            fi
+            CLI_DB="$2"
+            shift 2
+            ;;
+        --dry-run)
+            DRY_RUN="true"
+            shift
+            ;;
+        --local)
+            CLI_LOCAL="true"
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            log_err "Unknown option '$1'."
+            usage >&2
+            exit 1
+            ;;
+    esac
+done
+
 echo "This script identifies performance risks (tables without Primary Keys) and performs conditional optimization based on fragmentation heuristics."
 
 load_config
+init_module_log "maintenance"
 require_binaries MYSQLCONNECT
 
-if [[ -z "$DATABASE" ]]; then
-    log_err "DATABASE is not configured in '$CONFIG_FILE'. Re-run modules/Setup.sh and specify a target database."
+# Resolve target database: CLI --db > TARGET_DB env > config DATABASE
+TARGET_DB_FINAL="${CLI_DB:-${TARGET_DB:-$DATABASE}}"
+if [[ -z "$TARGET_DB_FINAL" ]]; then
+    log_err "No target database specified. Configure DATABASE in '$CONFIG_FILE' or pass --db <name>."
     exit 1
+fi
+
+if [[ -n "$CLI_LOCAL" ]]; then
+    OPTIMIZE_LOCAL="true"
 fi
 
 if ! is_non_negative_int "$MIN_DATA_FREE"; then
@@ -25,15 +78,36 @@ if [[ ! "$FRAG_RATIO" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
     exit 1
 fi
 
-if ! check_db_connection "$DATABASE"; then
+if [[ "${DRY_RUN,,}" != "true" ]]; then
+    acquire_lock "maintenance"
+fi
+
+if ! check_db_connection "$TARGET_DB_FINAL"; then
     exit 1
 fi
 
-DB_SQL="$(escape_sql_literal "$DATABASE")"
+format_bytes() {
+    local bytes="$1"
+    if (( bytes >= 1048576 )); then
+        printf '%dMB' $((bytes / 1048576))
+    elif (( bytes >= 1024 )); then
+        printf '%dKB' $((bytes / 1024))
+    else
+        printf '%dB' "$bytes"
+    fi
+}
+
+DB_SQL="$(escape_sql_literal "$TARGET_DB_FINAL")"
 HAS_FAILURES=0
 
+ERR_LOG="$(mktemp)"
+cleanup() {
+    rm -f "$ERR_LOG"
+}
+trap cleanup EXIT
+
 # 1. Missing Primary Keys Check
-log_info "Index health check - missing primary keys in '$DATABASE'"
+log_info "Index health check - missing primary keys in '$TARGET_DB_FINAL'"
 
 if ! RAW_MISSING_PK="$(db_exec -N -B -e "
     SELECT t.table_name
@@ -46,7 +120,7 @@ if ! RAW_MISSING_PK="$(db_exec -N -B -e "
       AND t.table_type = 'BASE TABLE'
       AND c.constraint_name IS NULL
     ORDER BY t.table_name;")"; then
-    log_err "Failed to query missing primary keys for '$DATABASE'."
+    log_err "Failed to query missing primary keys for '$TARGET_DB_FINAL'."
     exit 1
 fi
 
@@ -56,9 +130,9 @@ while IFS= read -r TABLE; do
 done <<< "$RAW_MISSING_PK"
 
 if [[ ${#MISSING_PK_TABLES[@]} -eq 0 ]]; then
-    log_ok "All base tables in '$DATABASE' have Primary Keys."
+    log_ok "All base tables in '$TARGET_DB_FINAL' have Primary Keys."
 else
-    log_warn "The following tables in '$DATABASE' lack a Primary Key:"
+    log_warn "The following tables in '$TARGET_DB_FINAL' lack a Primary Key:"
     for TBL in "${MISSING_PK_TABLES[@]}"; do
         printf '  - %s\n' "$TBL"
     done
@@ -66,9 +140,10 @@ else
 fi
 
 # 2. Fragmentation Analysis & Conditional Optimization
-MIN_DATA_FREE_MB=$((MIN_DATA_FREE / 1024 / 1024))
-log_info "Fragmentation analysis (thresholds: data_free > ${MIN_DATA_FREE_MB}MB and data_free / (data_length + index_length) > ${FRAG_RATIO})"
+MIN_DATA_FREE_HR="$(format_bytes "$MIN_DATA_FREE")"
+log_info "Fragmentation analysis (thresholds: data_free > ${MIN_DATA_FREE_HR} and data_free / (data_length + index_length) > ${FRAG_RATIO})"
 
+OPTIMIZABLE_ENGINES="'innodb', 'myisam', 'aria'"
 INNODB_FILTER=""
 FILE_PER_TABLE="$(db_exec -N -B -e "SELECT @@innodb_file_per_table" 2>/dev/null || true)"
 if [[ "$FILE_PER_TABLE" == "0" || "${FILE_PER_TABLE^^}" == "OFF" ]]; then
@@ -76,7 +151,14 @@ if [[ "$FILE_PER_TABLE" == "0" || "${FILE_PER_TABLE^^}" == "OFF" ]]; then
     INNODB_FILTER="AND engine <> 'InnoDB'"
 fi
 
+# On MySQL 8.0+, disable 24h information_schema stats cache for this session so data_free is fresh
+STATS_PREFIX=""
+if db_exec -N -B -e "SHOW VARIABLES LIKE 'information_schema_stats_expiry'" 2>/dev/null | grep -qi "information_schema_stats_expiry"; then
+    STATS_PREFIX="SET SESSION information_schema_stats_expiry = 0;"
+fi
+
 if ! RAW_FRAG="$(db_exec -N -B -e "
+    ${STATS_PREFIX}
     SELECT table_name,
            COALESCE(engine, 'UNKNOWN'),
            ROUND((data_length + index_length) / 1048576, 2),
@@ -84,12 +166,13 @@ if ! RAW_FRAG="$(db_exec -N -B -e "
     FROM information_schema.tables
     WHERE table_schema = '${DB_SQL}'
       AND table_type = 'BASE TABLE'
+      AND LOWER(COALESCE(engine, '')) IN (${OPTIMIZABLE_ENGINES})
       AND (data_length + index_length) > 0
       AND data_free > ${MIN_DATA_FREE}
       AND (data_free / (data_length + index_length)) > ${FRAG_RATIO}
       ${INNODB_FILTER}
     ORDER BY data_free DESC;")"; then
-    log_err "Failed to query table fragmentation for '$DATABASE'."
+    log_err "Failed to query table fragmentation for '$TARGET_DB_FINAL'."
     exit 1
 fi
 
@@ -103,7 +186,18 @@ done <<< "$RAW_FRAG"
 
 if [[ ${#FRAGMENTED_TABLES[@]} -eq 0 ]]; then
     log_ok "No tables exceed fragmentation thresholds. No optimization needed."
+elif [[ "${DRY_RUN,,}" == "true" ]]; then
+    log_info "[DRY-RUN]: Found ${#FRAGMENTED_TABLES[@]} table(s) eligible for OPTIMIZE TABLE (no changes made):"
+    for INFO in "${FRAGMENTED_INFO[@]}"; do
+        printf '  - %s\n' "$INFO"
+    done
 else
+    OPT_CMD="OPTIMIZE TABLE"
+    if [[ "${OPTIMIZE_LOCAL,,}" == "true" ]]; then
+        OPT_CMD="OPTIMIZE LOCAL TABLE"
+        log_info "Using OPTIMIZE LOCAL TABLE (NO_WRITE_TO_BINLOG enabled)."
+    fi
+
     log_info "Optimizing ${#FRAGMENTED_TABLES[@]} fragmented table(s):"
     for idx in "${!FRAGMENTED_TABLES[@]}"; do
         TBL="${FRAGMENTED_TABLES[$idx]}"
@@ -111,17 +205,21 @@ else
         ESC_TBL="$(escape_sql_ident "$TBL")"
         log_info "Optimizing ${INFO}..."
 
+        : > "$ERR_LOG"
         OPT_RC=0
-        OPT_OUT="$(db_exec -N -B -D "$DATABASE" -e "OPTIMIZE TABLE \`${ESC_TBL}\`" 2>&1)" || OPT_RC=$?
+        OPT_OUT="$(db_exec -N -B -D "$TARGET_DB_FINAL" -e "${OPT_CMD} \`${ESC_TBL}\`" 2>"$ERR_LOG")" || OPT_RC=$?
 
         if [[ "$OPT_RC" -ne 0 ]]; then
-            log_err "OPTIMIZE TABLE failed for '$TBL' (exit code: $OPT_RC): $OPT_OUT"
+            log_err "${OPT_CMD} failed for '$TBL' (exit code: $OPT_RC)"
+            if [[ -s "$ERR_LOG" ]]; then
+                sed 's/^/  /' "$ERR_LOG" >&2
+            fi
             HAS_FAILURES=1
             continue
         fi
 
         # OPTIMIZE TABLE returns rows: Table<TAB>Op<TAB>Msg_type<TAB>Msg_text
-        # Even when Msg_type is 'error', the client exits 0, so inspect each row.
+        # Even when Msg_type is 'error' or status is 'Operation failed', the client exits 0.
         TABLE_ERR=0
         while IFS=$'\t' read -r _r_tbl _r_op r_type r_text; do
             [[ -z "${r_type:-}" ]] && continue
@@ -135,6 +233,12 @@ else
                     ;;
                 note)
                     log_info "OPTIMIZE TABLE '$TBL' note: ${r_text:-}"
+                    ;;
+                status)
+                    if [[ "${r_text,,}" == *"failed"* ]]; then
+                        log_err "OPTIMIZE TABLE '$TBL' status: ${r_text}"
+                        TABLE_ERR=1
+                    fi
                     ;;
             esac
         done <<< "$OPT_OUT"

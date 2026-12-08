@@ -79,17 +79,17 @@ The main entry point and every module support `-h` / `--help`:
 ./modules/Setup.sh --help
 ```
 
-All modules resolve paths relative to the suite directory automatically, log persistently to `logs/<module>.log` (`chmod 600`), and write-heavy modules (`Backup.sh`, `Maintenance.sh`, `StorageEngine.sh`) guard against overlapping runs with per-config `flock` locks:
+All modules are CWD-independent (safe from cron or symlinks), log persistently to `LOG_DIR/<module>.log` (default: `~/VLX_SwissTools/MariaDB_SwissKnife/logs/<module>.log`, `chmod 600`), and write-heavy modules (`Backup.sh`, `Maintenance.sh`, `StorageEngine.sh`) guard against overlapping runs with per-config `flock` locks:
 
 ```cron
-# Daily Backup at 02:00 AM (logs to logs/backup.log)
+# Daily Backup at 02:00 AM (logs to ~/VLX_SwissTools/MariaDB_SwissKnife/logs/backup.log)
 0 2 * * * /path/to/MariaDB_SwissKnife/modules/Backup.sh >/dev/null
 
-# Weekly Maintenance (Sunday at 04:00 AM, logs to logs/maintenance.log)
+# Weekly Maintenance (Sunday at 04:00 AM, logs to ~/VLX_SwissTools/MariaDB_SwissKnife/logs/maintenance.log)
 0 4 * * 0 /path/to/MariaDB_SwissKnife/modules/Maintenance.sh --local >/dev/null
 ```
 
-Modules also accept external profile configs (creating an adjacent `.<name>.cnf` credentials file) and environment overrides (`MARIADB_SWISSKNIFE_CONF`, `TARGET_DB`, `TARGET_ENGINE`, `DRY_RUN`, `AUTO_YES`, `STRICT_MODE`):
+Modules also accept external profile configs (creating an adjacent `.<name>.cnf` credentials file) and environment overrides (`MARIADB_SWISSKNIFE_CONF`, `VLX_CONF_HOME`, `VLX_DATA_HOME`, `TARGET_DB`, `TARGET_ENGINE`, `DRY_RUN`, `AUTO_YES`, `STRICT_MODE`):
 
 ```bash
 MARIADB_SWISSKNIFE_CONF="$HOME/.config/mariadb-swissknife/prod.conf" ./modules/Setup.sh

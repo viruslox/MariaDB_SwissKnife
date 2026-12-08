@@ -5,6 +5,9 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMPDIR="$(mktemp -d)"
 trap 'rm -rf "$TMPDIR"' EXIT
 
+export VLX_CONF_HOME="$TMPDIR/vlx_conf"
+export VLX_DATA_HOME="$TMPDIR/vlx_data"
+
 MOCK_BIN="$TMPDIR/bin"
 mkdir -p "$MOCK_BIN" "$TMPDIR/backups" "$TMPDIR/audits" "$TMPDIR/logs"
 
@@ -60,6 +63,7 @@ DB_DUMP_EXPIRE=30
 AUDIT_DIR=$(printf '%q' "$TMPDIR/audits")
 LOG_DIR=$(printf '%q' "$TMPDIR/logs")
 EOF
+chmod 600 "$TEST_CONF"
 
 # Seed mixed legacy 4-digit HHMM and 6-digit HHMMSS backups from 2020 (>30 days):
 # On 20200105, 020030 MUST sort newer than legacy 0200!
@@ -88,7 +92,7 @@ set -e
 : > "$MOCK_LOG"
 (
     cd /tmp
-    SUITE_DIR="$TMPDIR" MARIADB_SWISSKNIFE_CONF="$TEST_CONF" MOCK_LOG="$MOCK_LOG" \
+    MARIADB_SWISSKNIFE_CONF="$TEST_CONF" MOCK_LOG="$MOCK_LOG" \
         "$REPO_DIR/modules/Backup.sh" --db appdb --dry-run > "$TMPDIR/bkp_dry.out" 2>&1
 )
 ! grep -q "DUMP_ARGS:" "$MOCK_LOG" || { echo "Dry-run must not call mysqldump"; exit 1; }
@@ -100,7 +104,7 @@ grep -q "\[DRY-RUN\]: Would delete expired backup for 'appdb': 20200104_0200_app
 (
     cd /tmp
     set +e
-    SUITE_DIR="$TMPDIR" MARIADB_SWISSKNIFE_CONF="$TEST_CONF" MOCK_DUMP_FAIL_DB="faildb" MOCK_LOG="$MOCK_LOG" \
+    MARIADB_SWISSKNIFE_CONF="$TEST_CONF" MOCK_DUMP_FAIL_DB="faildb" MOCK_LOG="$MOCK_LOG" \
         "$REPO_DIR/modules/Backup.sh" > "$TMPDIR/bkp.out" 2>&1
     RC=$?
     set -e
@@ -130,7 +134,7 @@ grep -q "Got error 1044 for faildb" "$TMPDIR/logs/backup.log" || { echo "mysqldu
 : > "$MOCK_LOG"
 (
     cd /tmp
-    SUITE_DIR="$TMPDIR" MARIADB_SWISSKNIFE_CONF="$TEST_CONF" MOCK_MODE="show_restricted" MOCK_LOG="$MOCK_LOG" \
+    MARIADB_SWISSKNIFE_CONF="$TEST_CONF" MOCK_MODE="show_restricted" MOCK_LOG="$MOCK_LOG" \
         "$REPO_DIR/modules/Backup.sh" > "$TMPDIR/bkp_fb.out" 2>&1
 )
 grep -q -- "--databases -- appdb" "$MOCK_LOG" || { echo "Expected fallback dump of appdb"; cat "$MOCK_LOG"; exit 1; }
@@ -139,7 +143,7 @@ grep -q -- "--databases -- appdb" "$MOCK_LOG" || { echo "Expected fallback dump 
 (
     cd /tmp
     set +e
-    SUITE_DIR="$TMPDIR" MARIADB_SWISSKNIFE_CONF="$TEST_CONF" MOCK_MODE="conn_fail" \
+    MARIADB_SWISSKNIFE_CONF="$TEST_CONF" MOCK_MODE="conn_fail" \
         "$REPO_DIR/modules/Backup.sh" > "$TMPDIR/bkp2.out" 2>&1
     RC=$?
     set -e

@@ -1,7 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_DIR="$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+_resolve_script_dir() {
+    local src="$1" resolved=""
+    if command -v readlink >/dev/null 2>&1; then
+        resolved="$(readlink -f "$src" 2>/dev/null || true)"
+    fi
+    if [[ -n "$resolved" ]]; then
+        dirname -- "$resolved"
+    else
+        (cd -P -- "$(dirname -- "$src")" && pwd)
+    fi
+}
+
+SCRIPT_DIR="$(_resolve_script_dir "${BASH_SOURCE[0]}")"
 # shellcheck source=common.sh
 source "${SCRIPT_DIR}/common.sh"
 
@@ -17,6 +29,11 @@ Options:
   --dry-run          List tables that would be migrated without taking a backup or running ALTER TABLE (also via DRY_RUN=true)
   --yes              Skip interactive confirmation for non-transactional engines (also via AUTO_YES=true)
   -h, --help         Show this help message
+
+Environment:
+  MARIADB_SWISSKNIFE_CONF   Path to configuration file (default: ~/.VLX_SwissTools/MariaDB_SwissKnife/MariaDB_SwissKnife.conf)
+  VLX_CONF_HOME             Base directory for hidden suite configuration (default: ~/.VLX_SwissTools)
+  VLX_DATA_HOME             Base directory for operational data (default: ~/VLX_SwissTools)
 EOF
 }
 
@@ -121,11 +138,8 @@ log_info "Available storage engines: ${AVAILABLE_LIST[*]}"
 
 REQUESTED_ENGINE="${CLI_ENGINE:-${TARGET_ENGINE:-}}"
 if [[ -z "$REQUESTED_ENGINE" ]]; then
-    if [[ ! -t 0 ]] && [[ ! -p /dev/stdin ]]; then
-        log_err "Non-interactive mode: specify target storage engine via --engine <name> or TARGET_ENGINE."
-        exit 1
-    fi
-    read_prompt "Specify target storage engine (default: InnoDB): " REQUESTED_ENGINE
+    read_prompt "Specify target storage engine (default: InnoDB): " REQUESTED_ENGINE false \
+        "Non-interactive mode: specify target storage engine via --engine <name> or TARGET_ENGINE."
     REQUESTED_ENGINE="${REQUESTED_ENGINE:-InnoDB}"
 fi
 
@@ -190,23 +204,27 @@ log_info "Found ${#TABLES_TO_ALTER[@]} table(s) to migrate to '$TARGET_ENGINE_FI
 
 # Warn and ask confirmation when migrating to a non-transactional engine (checks both local and cross-DB FKs)
 if [[ "${ENGINE_TRANSACTIONS["$REQ_LOWER"]}" != "YES" ]]; then
+    FK_COUNT=""
+    FK_RC=0
+    FK_ERR="$(mktemp)"
     FK_COUNT="$(db_exec -N -B -r -e "
         SELECT COUNT(*)
         FROM information_schema.KEY_COLUMN_USAGE
         WHERE (TABLE_SCHEMA = '${DB_SQL}' OR REFERENCED_TABLE_SCHEMA = '${DB_SQL}')
-          AND REFERENCED_TABLE_NAME IS NOT NULL;" 2>/dev/null || echo "0")"
+          AND REFERENCED_TABLE_NAME IS NOT NULL;" 2>"$FK_ERR")" || FK_RC=$?
 
     log_warn "Engine '$TARGET_ENGINE_FINAL' does NOT support ACID transactions or Foreign Keys."
-    if [[ "$FK_COUNT" =~ ^[0-9]+$ ]] && (( 10#$FK_COUNT > 0 )); then
+    if (( FK_RC != 0 )); then
+        log_warn "Could not inspect Foreign Key references for '$TARGET_DB_FINAL' (exit code: $FK_RC); verify FKs manually before proceeding."
+        log_err_file "$FK_ERR"
+    elif [[ "$FK_COUNT" =~ ^[0-9]+$ ]] && (( 10#$FK_COUNT > 0 )); then
         log_warn "Found ${FK_COUNT} Foreign Key reference(s) involving '$TARGET_DB_FINAL' (including cross-database FKs) that may block or break migration!"
     fi
+    rm -f "$FK_ERR"
     log_warn "Note: modules/Backup.sh uses --single-transaction, which only guarantees consistent dumps on transactional engines (e.g. InnoDB)."
     if ! is_true "$DRY_RUN" && ! is_true "$AUTO_YES"; then
-        if [[ ! -t 0 ]] && [[ ! -p /dev/stdin ]]; then
-            log_err "Non-interactive mode: pass --yes (or AUTO_YES=true) to confirm migration to non-transactional engine '${TARGET_ENGINE_FINAL}'."
-            exit 1
-        fi
-        read_prompt "Are you sure you want to migrate ${#TABLES_TO_ALTER[@]} table(s) in '${TARGET_DB_FINAL}' to '${TARGET_ENGINE_FINAL}'? [y/N]: " CONFIRM
+        read_prompt "Are you sure you want to migrate ${#TABLES_TO_ALTER[@]} table(s) in '${TARGET_DB_FINAL}' to '${TARGET_ENGINE_FINAL}'? [y/N]: " CONFIRM false \
+            "Non-interactive mode: pass --yes (or AUTO_YES=true) to confirm migration to non-transactional engine '${TARGET_ENGINE_FINAL}'."
         if [[ ! "$CONFIRM" =~ ^[Yy]([Ee][Ss])?$ ]]; then
             log_info "Migration aborted by user."
             exit 0
@@ -225,7 +243,7 @@ fi
 
 # Verified pre-migration backup in BACKUP_DIR/pre_migration (isolated from Backup.sh retention!)
 PRE_MIG_DIR="${BACKUP_DIR}/pre_migration"
-( umask 077; mkdir -p "$PRE_MIG_DIR" )
+ensure_private_dir "$PRE_MIG_DIR"
 TIMESTAMP="$(date +%Y%m%d_%H%M%S)"
 DUMP_FILE="${PRE_MIG_DIR}/${TIMESTAMP}_${TARGET_DB_FINAL}_pre_migration.sql"
 TMP_DUMP="${DUMP_FILE}.tmp"

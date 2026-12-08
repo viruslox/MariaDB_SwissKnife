@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_DIR="$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+_mod_src="${BASH_SOURCE[0]}"
+command -v readlink >/dev/null 2>&1 && _mod_res="$(readlink -f "$_mod_src" 2>/dev/null || true)" && [[ -n "$_mod_res" ]] && _mod_src="$_mod_res"
+SCRIPT_DIR="$(cd -P -- "$(dirname -- "$_mod_src")" && pwd)"
+unset _mod_src _mod_res
 # shellcheck source=common.sh
 source "${SCRIPT_DIR}/common.sh"
 
@@ -14,6 +17,11 @@ Existing custom settings (binary paths, retention, paths, thresholds, CLIENT_CNF
 
 Options:
   -h, --help    Show this help message
+
+Environment variables:
+  MARIADB_SWISSKNIFE_CONF   Override configuration file path
+  VLX_CONF_HOME             Base hidden config directory (default: ~/.VLX_SwissTools)
+  VLX_DATA_HOME             Base visible data directory (default: ~/VLX_SwissTools)
 EOF
 }
 
@@ -75,6 +83,7 @@ if [[ -f "$CONFIG_FILE" ]]; then
     EXISTING_CLIENT_CNF="${CLIENT_CNF:-$DEFAULT_CLIENT_CNF}"
 
     if [[ -f "$EXISTING_CLIENT_CNF" ]]; then
+        check_file_security "$EXISTING_CLIENT_CNF" true
         EXISTING_USER="$(read_cnf_value "$EXISTING_CLIENT_CNF" user || true)"
         _cnf_host="$(read_cnf_value "$EXISTING_CLIENT_CNF" host || true)"
         _cnf_port="$(read_cnf_value "$EXISTING_CLIENT_CNF" port || true)"
@@ -84,9 +93,6 @@ if [[ -f "$CONFIG_FILE" ]]; then
         unset _cnf_host _cnf_port
     fi
 fi
-
-LOG_DIR="$EXISTING_LOG_DIR"
-init_module_log "setup"
 
 print_header "MariaDB SwissKnife - Setup & Configuration"
 echo "This wizard creates (or updates) configuration files for your MariaDB/MySQL service."
@@ -132,6 +138,7 @@ cleanup() {
 install_cleanup_trap cleanup
 
 get_credentials() {
+    print_section "Connection & Storage Settings"
     while true; do
         if [[ -n "$EXISTING_USER" ]]; then
             read_prompt "Database User (press Enter for '${EXISTING_USER}'): " MYSQL_USER
@@ -186,14 +193,19 @@ get_credentials() {
         log_warn "Note: MariaDB/MySQL clients ignore port '${MYSQL_PORT}' when host is 'localhost' (Unix socket is used). Use '127.0.0.1' for TCP."
     fi
 
-    local cur_data_base new_data_base=""
-    cur_data_base="$(dirname -- "$EXISTING_BACKUP_DIR")"
-    read_prompt "Data Directory for backups/audits/logs (press Enter for '${cur_data_base}'): " new_data_base
-    if [[ -n "$new_data_base" && "$new_data_base" != "$cur_data_base" ]]; then
-        new_data_base="${new_data_base%/}"
-        EXISTING_BACKUP_DIR="${new_data_base}/backups"
-        EXISTING_AUDIT_DIR="${new_data_base}/audits"
-        EXISTING_LOG_DIR="${new_data_base}/logs"
+    local cur_data_base new_data_base="" norm_new=""
+    cur_data_base="$(_canonicalize_path "$(dirname -- "$EXISTING_BACKUP_DIR")")"
+    read_prompt "Data Directory for backups/audits/logs (press Enter to keep '${cur_data_base}'): " new_data_base
+    new_data_base="$(_trim_ws "$new_data_base")"
+    if [[ -n "$new_data_base" ]]; then
+        norm_new="$(_canonicalize_path "$new_data_base")"
+        if [[ "$norm_new" == "/" ]]; then
+            log_warn "Ignoring '/' as Data Directory; keeping '${cur_data_base}'."
+        elif [[ "$norm_new" != "$cur_data_base" ]]; then
+            EXISTING_BACKUP_DIR="${norm_new}/backups"
+            EXISTING_AUDIT_DIR="${norm_new}/audits"
+            EXISTING_LOG_DIR="${norm_new}/logs"
+        fi
     fi
 }
 
@@ -203,15 +215,14 @@ save_configuration() {
     [[ -f "$client_cnf" ]] && had_cnf="true"
     [[ -f "$CONFIG_FILE" ]] && had_conf="true"
 
-    write_client_cnf "$client_cnf" "$MYSQL_USER" "$MYSQL_PASSWORD" "$MYSQL_HOST" "$MYSQL_PORT" "$MYSQL_SOCKET" "true"
-
+    # Stage CONFIG_FILE first so both files stay consistent on disk errors
+    local cfg_dir tmp_conf=""
+    cfg_dir="$(dirname -- "$CONFIG_FILE")"
+    ensure_private_dir "$cfg_dir"
+    tmp_conf="$(umask 077 && mktemp "${cfg_dir}/.mariadb-conf.XXXXXX")"
     (
+        set -e
         umask 077
-        local cfg_dir tmp_conf
-        cfg_dir="$(dirname -- "$CONFIG_FILE")"
-        mkdir -p "$cfg_dir"
-        tmp_conf="$(mktemp "${cfg_dir}/.mariadb-conf.XXXXXX")"
-        trap 'rm -f "$tmp_conf"' EXIT
         {
             printf '# MariaDB SwissKnife Configuration\n'
             printf '# Updated on %s\n\n' "$(date)"
@@ -241,13 +252,26 @@ save_configuration() {
             printf 'LOG_DIR=%q\n' "$EXISTING_LOG_DIR"
         } > "$tmp_conf"
         chmod 600 "$tmp_conf"
-        if [[ -f "$CONFIG_FILE" ]]; then
-            cp -p "$CONFIG_FILE" "${CONFIG_FILE}.bak"
-            chmod 600 "${CONFIG_FILE}.bak"
-        fi
-        mv -f "$tmp_conf" "$CONFIG_FILE"
-        trap - EXIT
-    )
+    ) || {
+        rm -f "$tmp_conf"
+        log_err "Failed to stage configuration file '$CONFIG_FILE'."
+        exit 1
+    }
+
+    write_client_cnf "$client_cnf" "$MYSQL_USER" "$MYSQL_PASSWORD" "$MYSQL_HOST" "$MYSQL_PORT" "$MYSQL_SOCKET" "true" || {
+        rm -f "$tmp_conf"
+        log_err "Failed to write credentials file '$client_cnf'."
+        exit 1
+    }
+
+    if [[ "$had_conf" == "true" ]]; then
+        backup_file_private "$CONFIG_FILE"
+    fi
+    mv -f "$tmp_conf" "$CONFIG_FILE"
+
+    # Initialize module log inside the final configured LOG_DIR (avoids polluting default dir on external profiles)
+    LOG_DIR="$EXISTING_LOG_DIR"
+    init_module_log "setup"
 
     if [[ "$had_conf" == "true" ]]; then
         log_info "Previous configuration backed up (chmod 600) to: ${CONFIG_FILE}.bak"

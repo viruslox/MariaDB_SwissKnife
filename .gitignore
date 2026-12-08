@@ -17,5 +17,8 @@ logs/
 *.log
 *.lock
 .mariadb-test.*
+.mariadb-conf.*
+.mariadb-cnf.*
+.bak.*
 .migrate.*
 Security_Report_*.txt

@@ -65,19 +65,22 @@ FRAG_RATIO=0.2
 MIN_DATA_FREE=524288
 LOG_DIR=$(printf '%q' "$TMPDIR/logs")
 EOF
+chmod 600 "$TEST_CONF"
 
 MOCK_LOG="$TMPDIR/sql.log"
 
 (
     cd /tmp
-    export SUITE_DIR="$TMPDIR"
+    export VLX_CONF_HOME="$TMPDIR/vlx_conf"
+    export VLX_DATA_HOME="$TMPDIR/vlx_data"
 
     # 1. --dry-run inspects fragmentation and formats <1MB threshold as KB without calling OPTIMIZE
     : > "$MOCK_LOG"
     MARIADB_SWISSKNIFE_CONF="$TEST_CONF" MOCK_MYSQL8=1 MOCK_LOG="$MOCK_LOG" \
-        "$REPO_DIR/modules/Maintenance.sh" --db customdb --dry-run > "$TMPDIR/m_dry.out" 2>&1
+        "$REPO_DIR/modules/Maintenance.sh" --db customdb --dry-run --local > "$TMPDIR/m_dry.out" 2>"$TMPDIR/m_dry.err"
     grep -q "512KB" "$TMPDIR/m_dry.out" || { echo "Expected 512KB display"; cat "$TMPDIR/m_dry.out"; exit 1; }
-    grep -q "\[DRY-RUN\]" "$TMPDIR/m_dry.out" || { echo "Missing DRY-RUN output"; exit 1; }
+    grep -q "\[DRY-RUN\]:.*OPTIMIZE LOCAL TABLE" "$TMPDIR/m_dry.out" || { echo "DRY-RUN should reflect --local"; cat "$TMPDIR/m_dry.out"; exit 1; }
+    grep -q "logs_no_pk" "$TMPDIR/m_dry.err" || { echo "Missing PK table list should go to stderr for cron >/dev/null visibility"; cat "$TMPDIR/m_dry.err"; exit 1; }
     ! grep -q "SQL: OPTIMIZE" "$MOCK_LOG" || { echo "DRY-RUN must not run OPTIMIZE!"; exit 1; }
     grep -q "information_schema_stats_expiry = 0" "$MOCK_LOG" || { echo "Expected stats_expiry=0 on MySQL 8"; exit 1; }
     grep -q "table_schema = 'customdb'" "$MOCK_LOG" || { echo "Expected --db override to customdb"; exit 1; }

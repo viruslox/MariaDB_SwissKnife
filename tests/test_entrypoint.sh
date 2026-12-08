@@ -4,6 +4,8 @@ set -euo pipefail
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMPDIR="$(mktemp -d)"
 trap 'rm -rf "$TMPDIR"' EXIT
+export VLX_CONF_HOME="$TMPDIR/vlx_conf"
+export VLX_DATA_HOME="$TMPDIR/vlx_data"
 
 # 1. --help and help print usage and exit 0
 "$REPO_DIR/MariaDB_SwissKnife.sh" --help | grep -q "Usage: MariaDB_SwissKnife.sh"

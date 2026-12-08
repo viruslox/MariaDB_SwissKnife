@@ -1,7 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_DIR="$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+_resolve_script_dir() {
+    local src="$1" resolved=""
+    if command -v readlink >/dev/null 2>&1; then
+        resolved="$(readlink -f "$src" 2>/dev/null || true)"
+    fi
+    if [[ -n "$resolved" ]]; then
+        dirname -- "$resolved"
+    else
+        (cd -P -- "$(dirname -- "$src")" && pwd)
+    fi
+}
+
+SCRIPT_DIR="$(_resolve_script_dir "${BASH_SOURCE[0]}")"
 # shellcheck source=common.sh
 source "${SCRIPT_DIR}/common.sh"
 
@@ -16,6 +28,11 @@ Options:
   --dry-run     Analyze missing Primary Keys and fragmentation without running OPTIMIZE TABLE (also via DRY_RUN=true)
   --local       Run OPTIMIZE LOCAL TABLE (skip binlog replication to avoid replica lag)
   -h, --help    Show this help message
+
+Environment:
+  MARIADB_SWISSKNIFE_CONF   Path to configuration file (default: ~/.VLX_SwissTools/MariaDB_SwissKnife/MariaDB_SwissKnife.conf)
+  VLX_CONF_HOME             Base directory for hidden suite configuration (default: ~/.VLX_SwissTools)
+  VLX_DATA_HOME             Base directory for operational data (default: ~/VLX_SwissTools)
 EOF
 }
 
@@ -75,7 +92,7 @@ if ! is_non_negative_int "$MIN_DATA_FREE"; then
     exit 1
 fi
 
-if [[ ! "$FRAG_RATIO" =~ ^[0-9]+(\.[0-9]+)?$ ]] || ! awk -v r="$FRAG_RATIO" 'BEGIN { exit !(r >= 0 && r < 1) }'; then
+if [[ ! "$FRAG_RATIO" =~ ^[0-9]+(\.[0-9]+)?$ ]] || ! LC_ALL=C awk -v r="$FRAG_RATIO" 'BEGIN { exit !(r >= 0 && r < 1) }'; then
     log_err "Invalid FRAG_RATIO value '$FRAG_RATIO' (must be a ratio between 0 and 1, e.g. 0.2 for 20%)."
     exit 1
 fi
@@ -121,8 +138,9 @@ if ! RAW_MISSING_PK="$(db_exec -N -B -r -e "
     WHERE t.table_schema = '${DB_SQL}'
       AND t.table_type = 'BASE TABLE'
       AND c.constraint_name IS NULL
-    ORDER BY t.table_name;")"; then
+    ORDER BY t.table_name;" 2>"$ERR_LOG")"; then
     log_err "Failed to query missing primary keys for '$TARGET_DB_FINAL'."
+    log_err_file "$ERR_LOG"
     exit 1
 fi
 
@@ -136,7 +154,7 @@ if [[ ${#MISSING_PK_TABLES[@]} -eq 0 ]]; then
 else
     log_warn "The following tables in '$TARGET_DB_FINAL' lack a Primary Key:"
     for TBL in "${MISSING_PK_TABLES[@]}"; do
-        log_detail "- $TBL"
+        log_warn_detail "- $TBL"
     done
     log_info "Consider adding an explicit Primary Key (e.g. AUTO_INCREMENT) to these tables."
 fi
@@ -171,8 +189,9 @@ if ! RAW_FRAG="$(db_exec -N -B -r -e "
       AND (data_length + index_length + data_free) > 0
       AND data_free > ${MIN_DATA_FREE}
       AND (data_free / (data_length + index_length + data_free)) > ${FRAG_RATIO}
-    ORDER BY data_free DESC;")"; then
+    ORDER BY data_free DESC;" 2>"$ERR_LOG")"; then
     log_err "Failed to query table fragmentation for '$TARGET_DB_FINAL'."
+    log_err_file "$ERR_LOG"
     exit 1
 fi
 
@@ -184,17 +203,20 @@ while IFS=$'\t' read -r TBL ENG SIZE_MB FREE_MB; do
     FRAGMENTED_INFO+=("${TBL} (engine=${ENG}, size=${SIZE_MB}MB, data_free=${FREE_MB}MB)")
 done <<< "$RAW_FRAG"
 
+OPT_CMD="OPTIMIZE TABLE"
+if is_true "$OPTIMIZE_LOCAL"; then
+    OPT_CMD="OPTIMIZE LOCAL TABLE"
+fi
+
 if [[ ${#FRAGMENTED_TABLES[@]} -eq 0 ]]; then
     log_ok "No tables exceed fragmentation thresholds. No optimization needed."
 elif is_true "$DRY_RUN"; then
-    log_info "[DRY-RUN]: Found ${#FRAGMENTED_TABLES[@]} table(s) eligible for OPTIMIZE TABLE (no changes made):"
+    log_info "[DRY-RUN]: Found ${#FRAGMENTED_TABLES[@]} table(s) eligible for ${OPT_CMD} (no changes made):"
     for INFO in "${FRAGMENTED_INFO[@]}"; do
         log_detail "- $INFO"
     done
 else
-    OPT_CMD="OPTIMIZE TABLE"
     if is_true "$OPTIMIZE_LOCAL"; then
-        OPT_CMD="OPTIMIZE LOCAL TABLE"
         log_info "Using OPTIMIZE LOCAL TABLE (NO_WRITE_TO_BINLOG enabled)."
     fi
 

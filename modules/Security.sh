@@ -1,7 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_DIR="$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+_resolve_script_dir() {
+    local src="$1" resolved=""
+    if command -v readlink >/dev/null 2>&1; then
+        resolved="$(readlink -f "$src" 2>/dev/null || true)"
+    fi
+    if [[ -n "$resolved" ]]; then
+        dirname -- "$resolved"
+    else
+        (cd -P -- "$(dirname -- "$src")" && pwd)
+    fi
+}
+
+SCRIPT_DIR="$(_resolve_script_dir "${BASH_SOURCE[0]}")"
 # shellcheck source=common.sh
 source "${SCRIPT_DIR}/common.sh"
 
@@ -14,6 +26,11 @@ Performs a read-only security audit on MariaDB/MySQL users, privileges, and serv
 Options:
   --strict      Exit with code 2 if one or more security findings are detected (also via STRICT_MODE=true)
   -h, --help    Show this help message
+
+Environment:
+  MARIADB_SWISSKNIFE_CONF   Path to configuration file (default: ~/.VLX_SwissTools/MariaDB_SwissKnife/MariaDB_SwissKnife.conf)
+  VLX_CONF_HOME             Base directory for hidden suite configuration (default: ~/.VLX_SwissTools)
+  VLX_DATA_HOME             Base directory for operational data (default: ~/VLX_SwissTools)
 EOF
 }
 
@@ -167,7 +184,7 @@ if [[ -n "${USER_COLS[account_locked]:-}" ]]; then
     ACTIVE_USER_FILTER+=" AND COALESCE(account_locked, 'N') <> 'Y'"
 fi
 
-( umask 077; mkdir -p "$AUDIT_DIR" )
+ensure_private_dir "$AUDIT_DIR"
 TIMESTAMP="$(date +%Y%m%d_%H%M%S)"
 REPORT_FILE="${AUDIT_DIR}/Security_Report_${TIMESTAMP}.txt"
 if [[ -e "$REPORT_FILE" ]]; then
@@ -307,10 +324,11 @@ is_wildcard_bind_address() {
     fi
 
     if [[ "$HAS_GLOBAL_GRANTS" == "true" ]]; then
+        DYN_PRIV_LIST="'SYSTEM_USER', 'CONNECTION_ADMIN', 'ROLE_ADMIN', 'BINLOG_ADMIN', 'SERVICE_CONNECTION_ADMIN', 'SESSION_VARIABLES_ADMIN', 'SYSTEM_VARIABLES_ADMIN', 'SET_USER_ID', 'PERSIST_RO_VARIABLES_ADMIN', 'BACKUP_ADMIN', 'CLONE_ADMIN', 'REPLICATION_SLAVE_ADMIN'"
         if [[ -n "${USER_COLS[account_locked]:-}" ]]; then
-            DYN_GRANTS_QUERY="SELECT g.USER, g.HOST, g.PRIV FROM mysql.global_grants g LEFT JOIN mysql.user u ON g.USER = u.User AND g.HOST = u.Host WHERE g.HOST = '%' AND COALESCE(u.account_locked, 'N') <> 'Y' AND g.PRIV IN ('SYSTEM_USER', 'CONNECTION_ADMIN', 'ROLE_ADMIN', 'BINLOG_ADMIN', 'SERVICE_CONNECTION_ADMIN', 'SESSION_VARIABLES_ADMIN');"
+            DYN_GRANTS_QUERY="SELECT g.USER, g.HOST, g.PRIV FROM mysql.global_grants g LEFT JOIN mysql.user u ON g.USER = u.User AND g.HOST = u.Host WHERE g.HOST = '%' AND COALESCE(u.account_locked, 'N') <> 'Y' AND g.PRIV IN (${DYN_PRIV_LIST});"
         else
-            DYN_GRANTS_QUERY="SELECT USER, HOST, PRIV FROM mysql.global_grants WHERE HOST = '%' AND PRIV IN ('SYSTEM_USER', 'CONNECTION_ADMIN', 'ROLE_ADMIN', 'BINLOG_ADMIN', 'SERVICE_CONNECTION_ADMIN', 'SESSION_VARIABLES_ADMIN');"
+            DYN_GRANTS_QUERY="SELECT USER, HOST, PRIV FROM mysql.global_grants WHERE HOST = '%' AND PRIV IN (${DYN_PRIV_LIST});"
         fi
         run_check \
             "Checking for active wildcard-host ('%') accounts with MySQL 8+ dynamic admin privileges" \
@@ -320,31 +338,44 @@ is_wildcard_bind_address() {
             "Restrict accounts with dynamic admin grants to specific hosts or subnets."
     fi
 
+    # Determine whether TCP networking is completely disabled (skip_networking=ON)
+    SKIP_NET=""
+    SN_RC=0
+    TCP_DISABLED="false"
+    fetch_server_var "skip_networking" SKIP_NET || SN_RC=$?
+    if (( SN_RC == 0 )) && [[ "${SKIP_NET^^}" == "ON" || "$SKIP_NET" == "1" ]]; then
+        TCP_DISABLED="true"
+    fi
+
     # Server-level hardening checks (capture real non-zero exit codes; errors produce STATUS: ERROR, never false PASS)
     printf '[INFO]: Checking server TLS/SSL configuration\n'
-    HAVE_SSL=""
-    REQ_TLS=""
-    SSL_RC=0
-    fetch_server_var "have_ssl" HAVE_SSL || SSL_RC=$?
-    if (( SSL_RC != 0 )); then
-        report_var_error "have_ssl" "$SSL_RC"
+    if [[ "$TCP_DISABLED" == "true" ]]; then
+        printf 'STATUS: PASS (skip_networking=%s; TCP networking disabled — local socket only)\n\n' "$SKIP_NET"
     else
-        TLS_RC=0
-        fetch_server_var "require_secure_transport" REQ_TLS || TLS_RC=$?
-        if (( TLS_RC != 0 )); then
-            report_var_error "require_secure_transport" "$TLS_RC"
-        elif [[ "${HAVE_SSL^^}" == "YES" ]]; then
-            if [[ "${REQ_TLS^^}" == "ON" || "$REQ_TLS" == "1" ]]; then
-                printf 'STATUS: PASS (TLS/SSL enabled and require_secure_transport=ON)\n\n'
+        HAVE_SSL=""
+        REQ_TLS=""
+        SSL_RC=0
+        fetch_server_var "have_ssl" HAVE_SSL || SSL_RC=$?
+        if (( SSL_RC != 0 )); then
+            report_var_error "have_ssl" "$SSL_RC"
+        else
+            TLS_RC=0
+            fetch_server_var "require_secure_transport" REQ_TLS || TLS_RC=$?
+            if (( TLS_RC != 0 )); then
+                report_var_error "require_secure_transport" "$TLS_RC"
+            elif [[ "${HAVE_SSL^^}" == "YES" ]]; then
+                if [[ "${REQ_TLS^^}" == "ON" || "$REQ_TLS" == "1" ]]; then
+                    printf 'STATUS: PASS (TLS/SSL enabled and require_secure_transport=ON)\n\n'
+                else
+                    printf 'STATUS: FAILED - TLS/SSL is enabled (have_ssl=%s) but require_secure_transport is %s\n' "$HAVE_SSL" "${REQ_TLS:-OFF}"
+                    printf 'Recommendation: Enable require_secure_transport = ON for remote connections.\n\n'
+                    AUDIT_FINDINGS=$((AUDIT_FINDINGS + 1))
+                fi
             else
-                printf 'STATUS: FAILED - TLS/SSL is enabled (have_ssl=%s) but require_secure_transport is %s\n' "$HAVE_SSL" "${REQ_TLS:-OFF}"
-                printf 'Recommendation: Enable require_secure_transport = ON for remote connections.\n\n'
+                printf 'STATUS: FAILED - TLS/SSL is not enabled (have_ssl=%s)\n' "${HAVE_SSL:-unknown}"
+                printf 'Recommendation: Configure TLS certificates and enable SSL/TLS on the server.\n\n'
                 AUDIT_FINDINGS=$((AUDIT_FINDINGS + 1))
             fi
-        else
-            printf 'STATUS: FAILED - TLS/SSL is not enabled (have_ssl=%s)\n' "${HAVE_SSL:-unknown}"
-            printf 'Recommendation: Configure TLS certificates and enable SSL/TLS on the server.\n\n'
-            AUDIT_FINDINGS=$((AUDIT_FINDINGS + 1))
         fi
     fi
 
@@ -363,31 +394,29 @@ is_wildcard_bind_address() {
     fi
 
     printf '[INFO]: Checking bind_address exposure\n'
-    BIND_ADDR=""
-    BA_RC=0
-    fetch_server_var "bind_address" BIND_ADDR || BA_RC=$?
-    if (( BA_RC != 0 )); then
-        report_var_error "bind_address" "$BA_RC"
-    elif [[ -z "$BIND_ADDR" ]]; then
-        # On MariaDB, an empty bind_address listens on all interfaces unless skip_networking=ON
-        SKIP_NET=""
-        SN_RC=0
-        fetch_server_var "skip_networking" SKIP_NET || SN_RC=$?
-        if (( SN_RC != 0 )); then
-            report_var_error "skip_networking" "$SN_RC"
-        elif [[ "${SKIP_NET^^}" == "ON" || "$SKIP_NET" == "1" ]]; then
-            printf 'STATUS: PASS (skip_networking=%s; TCP networking disabled)\n\n' "$SKIP_NET"
-        else
-            printf 'STATUS: FAILED - bind_address is empty/unspecified (server listens on all interfaces)\n'
-            printf 'Recommendation: Set bind_address = 127.0.0.1 (or a dedicated private interface) and enforce firewall rules.\n\n'
-            AUDIT_FINDINGS=$((AUDIT_FINDINGS + 1))
-        fi
-    elif is_wildcard_bind_address "$BIND_ADDR"; then
-        printf 'STATUS: FAILED - Server listens on all interfaces (bind_address=%s)\n' "$BIND_ADDR"
-        printf 'Recommendation: Bind to 127.0.0.1 or a dedicated private interface and enforce firewall rules.\n\n'
-        AUDIT_FINDINGS=$((AUDIT_FINDINGS + 1))
+    if [[ "$TCP_DISABLED" == "true" ]]; then
+        printf 'STATUS: PASS (skip_networking=%s; TCP networking disabled)\n\n' "$SKIP_NET"
     else
-        printf 'STATUS: PASS (bind_address=%s)\n\n' "$BIND_ADDR"
+        BIND_ADDR=""
+        BA_RC=0
+        fetch_server_var "bind_address" BIND_ADDR || BA_RC=$?
+        if (( BA_RC != 0 )); then
+            report_var_error "bind_address" "$BA_RC"
+        elif [[ -z "$BIND_ADDR" ]]; then
+            if (( SN_RC != 0 )); then
+                report_var_error "skip_networking" "$SN_RC"
+            else
+                printf 'STATUS: FAILED - bind_address is empty/unspecified (server listens on all interfaces)\n'
+                printf 'Recommendation: Set bind_address = 127.0.0.1 (or a dedicated private interface) and enforce firewall rules.\n\n'
+                AUDIT_FINDINGS=$((AUDIT_FINDINGS + 1))
+            fi
+        elif is_wildcard_bind_address "$BIND_ADDR"; then
+            printf 'STATUS: FAILED - Server listens on all interfaces (bind_address=%s)\n' "$BIND_ADDR"
+            printf 'Recommendation: Bind to 127.0.0.1 or a dedicated private interface and enforce firewall rules.\n\n'
+            AUDIT_FINDINGS=$((AUDIT_FINDINGS + 1))
+        else
+            printf 'STATUS: PASS (bind_address=%s)\n\n' "$BIND_ADDR"
+        fi
     fi
 
     printf 'Summary: %d finding(s), %d query error(s).\n' "$AUDIT_FINDINGS" "$AUDIT_ERRORS"

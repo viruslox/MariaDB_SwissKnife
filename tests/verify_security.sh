@@ -130,10 +130,16 @@ MYSQLCONNECT=$(printf '%q' "$MOCK_BIN/mariadb")
 AUDIT_DIR=$(printf '%q' "$TMPDIR/audits")
 LOG_DIR=$(printf '%q' "$TMPDIR/logs")
 EOF
+chmod 600 "$TEST_CONF"
 
 (
     cd /tmp
-    export SUITE_DIR="$TMPDIR"
+    export VLX_CONF_HOME="$TMPDIR/vlx_conf"
+    export VLX_DATA_HOME="$TMPDIR/vlx_data"
+
+    extract_report() {
+        sed -n 's/^\[INFO\]: Creating security report: //p' "$1" | tail -n 1
+    }
 
     # 1. Clean MariaDB 10.11 run (uses mysql.global_priv, all server hardening PASS)
     MARIADB_SWISSKNIFE_CONF="$TEST_CONF" MOCK_FLAVOR="mariadb" \
@@ -143,6 +149,12 @@ EOF
     MARIADB_SWISSKNIFE_CONF="$TEST_CONF" MOCK_FLAVOR="mysql8" \
         "$REPO_DIR/modules/Security.sh" --strict > "$TMPDIR/sec2.out" 2>&1
 
+    # 2b. skip_networking=ON with wildcard bind_address=* and SSL disabled must PASS (local-socket-only server)
+    MARIADB_SWISSKNIFE_CONF="$TEST_CONF" MOCK_FLAVOR="mysql8" MOCK_SKIP_NET="ON" MOCK_BIND="*" MOCK_SSL="DISABLED" \
+        "$REPO_DIR/modules/Security.sh" --strict > "$TMPDIR/sec_skipnet.out" 2>&1
+    SKIP_REPORT="$(extract_report "$TMPDIR/sec_skipnet.out")"
+    grep -q "skip_networking=ON; TCP networking disabled" "$SKIP_REPORT" || { echo "Expected skip_networking PASS"; cat "$SKIP_REPORT"; exit 1; }
+
     # 3. Real findings detected + STRICT_MODE=true env var exits 2 (dual-auth + comma-separated bind_address!)
     set +e
     MARIADB_SWISSKNIFE_CONF="$TEST_CONF" MOCK_FLAVOR="mariadb" MOCK_FINDING=1 MOCK_LOCAL_INFILE=ON MOCK_BIND="127.0.0.1, 0.0.0.0" STRICT_MODE=true \
@@ -150,7 +162,7 @@ EOF
     RC=$?
     set -e
     [[ "$RC" -eq 2 ]] || { echo "Expected exit 2 with STRICT_MODE=true on findings, got $RC"; cat "$TMPDIR/sec_find.out"; exit 1; }
-    FIND_REPORT="$(ls -1t "$TMPDIR/audits"/Security_Report_*.txt | head -n 1)"
+    FIND_REPORT="$(extract_report "$TMPDIR/sec_find.out")"
     grep -q "STATUS: FAILED - Found active users with empty passwords" "$FIND_REPORT" || { echo "Missing empty-pwd finding"; cat "$FIND_REPORT"; exit 1; }
     grep -q "local_infile is enabled" "$FIND_REPORT" || { echo "Missing local_infile finding"; exit 1; }
     grep -q "bind_address=127.0.0.1, 0.0.0.0" "$FIND_REPORT" || { echo "Missing comma-separated bind_address finding"; cat "$FIND_REPORT"; exit 1; }
@@ -162,7 +174,7 @@ EOF
     RC=$?
     set -e
     [[ "$RC" -eq 1 ]] || { echo "Expected exit 1 on SHOW VARIABLES failure, got $RC"; exit 1; }
-    VARERR_REPORT="$(ls -1t "$TMPDIR/audits"/Security_Report_*.txt | head -n 1)"
+    VARERR_REPORT="$(extract_report "$TMPDIR/sec_varerr.out")"
     grep -q "STATUS: ERROR - Failed to query server variable local_infile (exit code: 1)" "$VARERR_REPORT" || { echo "Expected STATUS: ERROR with exit code 1 for local_infile"; cat "$VARERR_REPORT"; exit 1; }
     grep -q "STATUS: ERROR - Failed to query server variable bind_address (exit code: 1)" "$VARERR_REPORT" || { echo "Expected STATUS: ERROR with exit code 1 for bind_address"; cat "$VARERR_REPORT"; exit 1; }
 
@@ -173,7 +185,7 @@ EOF
     RC=$?
     set -e
     [[ "$RC" -eq 2 ]] || { echo "Expected exit 2 on empty bind_address with skip_networking=OFF, got $RC"; cat "$TMPDIR/sec_empty_bind.out"; exit 1; }
-    EB_REPORT="$(ls -1t "$TMPDIR/audits"/Security_Report_*.txt | head -n 1)"
+    EB_REPORT="$(extract_report "$TMPDIR/sec_empty_bind.out")"
     grep -q "bind_address is empty/unspecified" "$EB_REPORT" || { echo "Expected empty bind_address finding"; cat "$EB_REPORT"; exit 1; }
 
     # 4. MySQL 8 dynamic privilege finding detected
@@ -207,7 +219,7 @@ EOF
     [[ "$RC" -eq 1 ]] || { echo "Expected exit 1 on SQL error"; exit 1; }
 )
 
-LATEST_REPORT="$(ls -1t "$TMPDIR/audits"/Security_Report_*.txt | head -n 1)"
+LATEST_REPORT="$(sed -n 's/^\[INFO\]: Creating security report: //p' "$TMPDIR/sec5.out" | tail -n 1)"
 [[ "$(stat -c '%a' "$LATEST_REPORT")" == "600" ]] || { echo "Audit report permissions != 600"; exit 1; }
 grep -q "STATUS: ERROR" "$LATEST_REPORT" || { echo "Expected STATUS: ERROR in report"; cat "$LATEST_REPORT"; exit 1; }
 [[ -s "$TMPDIR/logs/security.log" ]] || { echo "security.log not written"; exit 1; }

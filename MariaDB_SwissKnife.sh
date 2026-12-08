@@ -32,6 +32,11 @@ Commands:
   (none)            Launch the interactive main menu
   update            Update MariaDB SwissKnife via git pull (--ff-only)
   help, -h, --help  Show this help message
+
+Environment:
+  MARIADB_SWISSKNIFE_CONF   Path to configuration file (default: ~/.VLX_SwissTools/MariaDB_SwissKnife/MariaDB_SwissKnife.conf)
+  VLX_CONF_HOME             Base directory for hidden suite configuration (default: ~/.VLX_SwissTools)
+  VLX_DATA_HOME             Base directory for operational data (default: ~/VLX_SwissTools)
 EOF
 }
 

@@ -73,12 +73,14 @@ MYSQLCHECK=$(printf '%q' "$MOCK_BIN/mariadb-check")
 BACKUP_DIR=$(printf '%q' "$TMPDIR/backups")
 LOG_DIR=$(printf '%q' "$TMPDIR/logs")
 EOF
+chmod 600 "$TEST_CONF"
 
 MOCK_LOG="$TMPDIR/calls.log"
 
 (
     cd /tmp
-    export SUITE_DIR="$TMPDIR"
+    export VLX_CONF_HOME="$TMPDIR/vlx_conf"
+    export VLX_DATA_HOME="$TMPDIR/vlx_data"
 
     # 1. Invalid engine (and unsafe subscript characters) rejected via --engine
     set +e

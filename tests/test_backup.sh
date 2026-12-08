@@ -76,6 +76,25 @@ touch_old "20200104_020000_faildb.sql.gz"
 MOCK_LOG="$TMPDIR/dump.log"
 : > "$MOCK_LOG"
 
+# 0. Verify --help exits 0 without running dumps, and unknown flags exit 1
+"$REPO_DIR/modules/Backup.sh" --help | grep -q "Usage: Backup.sh"
+set +e
+"$REPO_DIR/modules/Backup.sh" --bad-opt >/dev/null 2>&1
+RC=$?
+set -e
+[[ "$RC" -eq 1 ]] || { echo "Backup.sh should reject unknown flag"; exit 1; }
+
+# 0b. Verify --dry-run and --db create/delete no files
+: > "$MOCK_LOG"
+(
+    cd /tmp
+    SUITE_DIR="$TMPDIR" MARIADB_SWISSKNIFE_CONF="$TEST_CONF" MOCK_LOG="$MOCK_LOG" \
+        "$REPO_DIR/modules/Backup.sh" --db appdb --dry-run > "$TMPDIR/bkp_dry.out" 2>&1
+)
+! grep -q "DUMP_ARGS:" "$MOCK_LOG" || { echo "Dry-run must not call mysqldump"; exit 1; }
+[[ -f "$TMPDIR/backups/20200101_0200_appdb.sql.gz" ]] || { echo "Dry-run must not delete old backups"; exit 1; }
+grep -q "\[DRY-RUN\]: Would dump 'appdb'" "$TMPDIR/bkp_dry.out" || { echo "Missing dry-run dump message"; exit 1; }
+
 # 1. Run from /tmp (cron simulation): verifies --events, skips 'mysql', per-DB retention, HHMM vs HHMMSS ordering, failed-DB protection
 (
     cd /tmp
@@ -102,8 +121,9 @@ FAILDB_CNT="$(find "$TMPDIR/backups" -maxdepth 1 -name '*_faildb.sql*' | wc -l)"
 [[ "$FAILDB_CNT" -eq 4 ]] || { echo "Expected 4 faildb backups preserved, got $FAILDB_CNT"; exit 1; }
 [[ "$(find "$TMPDIR/backups" -name '*.tmp' | wc -l)" -eq 0 ]] || { echo "Orphan .tmp file left behind"; exit 1; }
 
-# Verify persistent module log written
+# Verify persistent module log written WITH error details from mysqldump
 [[ -s "$TMPDIR/logs/backup.log" ]] || { echo "backup.log not written"; exit 1; }
+grep -q "Got error 1044 for faildb" "$TMPDIR/logs/backup.log" || { echo "mysqldump stderr missing in backup.log"; cat "$TMPDIR/logs/backup.log"; exit 1; }
 
 # 2. Verify SHOW DATABASES fallback to configured DATABASE
 : > "$MOCK_LOG"

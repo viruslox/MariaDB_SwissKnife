@@ -92,15 +92,15 @@ MOCK_LOG="$TMPDIR/calls.log"
     grep -q "cross-database FKs" "$TMPDIR/s2.out" || { echo "Missing FK warning"; cat "$TMPDIR/s2.out"; exit 1; }
     grep -q "Migration aborted by user" "$TMPDIR/s2.out" || { echo "Expected abort on Aria confirmation"; exit 1; }
 
-    # 3. Empty DB prints clear message (not 'All 0 table(s) already use...')
+    # 3. Empty DB prints clear message WITHOUT asking confirmation even for Aria!
     MARIADB_SWISSKNIFE_CONF="$TEST_CONF" MOCK_EMPTY_DB=1 \
-        "$REPO_DIR/modules/StorageEngine.sh" --engine InnoDB > "$TMPDIR/s_empty.out" 2>&1
+        "$REPO_DIR/modules/StorageEngine.sh" --engine Aria < /dev/null > "$TMPDIR/s_empty.out" 2>&1
     grep -q "No base tables found" "$TMPDIR/s_empty.out" || { echo "Expected clear empty-DB message"; cat "$TMPDIR/s_empty.out"; exit 1; }
 
-    # 4. --dry-run does not dump or alter
+    # 4. DRY_RUN=true env var works (case-insensitive) and does not dump or alter
     : > "$MOCK_LOG"
-    MARIADB_SWISSKNIFE_CONF="$TEST_CONF" MOCK_LOG="$MOCK_LOG" \
-        "$REPO_DIR/modules/StorageEngine.sh" --engine InnoDB --dry-run > "$TMPDIR/s_dry.out" 2>&1
+    MARIADB_SWISSKNIFE_CONF="$TEST_CONF" MOCK_LOG="$MOCK_LOG" DRY_RUN=TRUE \
+        "$REPO_DIR/modules/StorageEngine.sh" --engine InnoDB > "$TMPDIR/s_dry.out" 2>&1
     ! grep -q "CALLED_DUMP\|CALLED_ALTER" "$MOCK_LOG" || { echo "Dry-run must not dump or alter"; exit 1; }
 
     # 5. Pre-migration dump failure aborts BEFORE altering any table

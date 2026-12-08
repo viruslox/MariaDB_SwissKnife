@@ -47,6 +47,20 @@ case "${MOCK_MODE:-normal}" in
         fi
         exit 0
         ;;
+    var_error)
+        if [[ "$SQL" == "SELECT 1" || "$SQL" == "SELECT 1 FROM mysql.user LIMIT 1" ]]; then exit 0; fi
+        if [[ "$SQL" == "SELECT VERSION()" ]]; then echo "10.11.6-MariaDB"; exit 0; fi
+        if [[ "$SQL" == *"information_schema.TABLES"* ]]; then exit 0; fi
+        if [[ "$SQL" == *"information_schema.COLUMNS"* ]]; then
+            printf 'user\nhost\npassword\nauthentication_string\nplugin\naccount_locked\nis_role\n'
+            exit 0
+        fi
+        if [[ "$SQL" == SHOW\ VARIABLES* ]]; then
+            echo "ERROR 2013: Lost connection during query" >&2
+            exit 1
+        fi
+        exit 0
+        ;;
 esac
 
 if [[ "$SQL" == "SELECT 1" || "$SQL" == "SELECT 1 FROM mysql.user LIMIT 1" || "$SQL" == "SELECT 1 FROM mysql.global_priv LIMIT 1" || "$SQL" == "SELECT 1 FROM mysql.global_grants LIMIT 1" ]]; then
@@ -74,8 +88,13 @@ elif [[ "$SQL" == *"SHOW VARIABLES LIKE 'local_infile'"* ]]; then
 elif [[ "$SQL" == *"SHOW VARIABLES LIKE 'bind_address'"* ]]; then
     printf 'bind_address\t%s\n' "${MOCK_BIND:-127.0.0.1}"
 elif [[ "$SQL" == *"FROM mysql.global_priv"* ]]; then
+    # Enforce MariaDB 10.4+ JSON boolean 'true' check AND auth_or[1] coverage
+    if [[ "$SQL" != *"'true'"* || "$SQL" != *"auth_or[1]"* ]]; then
+        echo "MOCK ERR: global_priv query must handle JSON boolean 'true' and auth_or[1]" >&2
+        exit 1
+    fi
     if [[ "${MOCK_FINDING:-0}" == "1" ]]; then
-        printf '+------+-----------+-----------------------+------------+\n| User | Host      | Plugin                | Alt_Plugin |\n+------+-----------+-----------------------+------------+\n| dev  | localhost | unix_socket           | mysql_native_password |\n+------+-----------+-----------------------+------------+\n'
+        printf '+------+-----------+-----------------------+-----------------------+\n| User | Host      | Plugin                | Alt_Plugin            |\n+------+-----------+-----------------------+-----------------------+\n| dev  | localhost | unix_socket           | mysql_native_password |\n+------+-----------+-----------------------+-----------------------+\n'
     fi
     exit 0
 elif [[ "$SQL" == *"FROM mysql.global_grants"* ]]; then
@@ -118,17 +137,28 @@ EOF
     MARIADB_SWISSKNIFE_CONF="$TEST_CONF" MOCK_FLAVOR="mysql8" \
         "$REPO_DIR/modules/Security.sh" --strict > "$TMPDIR/sec2.out" 2>&1
 
-    # 3. Real findings detected + --strict exits 2 (MariaDB dual-auth + server hardening findings)
+    # 3. Real findings detected + STRICT_MODE=true env var exits 2 (dual-auth + comma-separated bind_address!)
     set +e
-    MARIADB_SWISSKNIFE_CONF="$TEST_CONF" MOCK_FLAVOR="mariadb" MOCK_FINDING=1 MOCK_LOCAL_INFILE=ON MOCK_BIND=0.0.0.0 \
-        "$REPO_DIR/modules/Security.sh" --strict > "$TMPDIR/sec_find.out" 2>&1
+    MARIADB_SWISSKNIFE_CONF="$TEST_CONF" MOCK_FLAVOR="mariadb" MOCK_FINDING=1 MOCK_LOCAL_INFILE=ON MOCK_BIND="127.0.0.1, 0.0.0.0" STRICT_MODE=true \
+        "$REPO_DIR/modules/Security.sh" > "$TMPDIR/sec_find.out" 2>&1
     RC=$?
     set -e
-    [[ "$RC" -eq 2 ]] || { echo "Expected exit 2 in --strict mode on findings, got $RC"; cat "$TMPDIR/sec_find.out"; exit 1; }
+    [[ "$RC" -eq 2 ]] || { echo "Expected exit 2 with STRICT_MODE=true on findings, got $RC"; cat "$TMPDIR/sec_find.out"; exit 1; }
     FIND_REPORT="$(ls -1t "$TMPDIR/audits"/Security_Report_*.txt | head -n 1)"
     grep -q "STATUS: FAILED - Found active users with empty passwords" "$FIND_REPORT" || { echo "Missing empty-pwd finding"; cat "$FIND_REPORT"; exit 1; }
     grep -q "local_infile is enabled" "$FIND_REPORT" || { echo "Missing local_infile finding"; exit 1; }
-    grep -q "bind_address=0.0.0.0" "$FIND_REPORT" || { echo "Missing bind_address finding"; exit 1; }
+    grep -q "bind_address=127.0.0.1, 0.0.0.0" "$FIND_REPORT" || { echo "Missing comma-separated bind_address finding"; cat "$FIND_REPORT"; exit 1; }
+
+    # 3b. SHOW VARIABLES failure must report STATUS: ERROR (never false PASS!) and exit 1
+    set +e
+    MARIADB_SWISSKNIFE_CONF="$TEST_CONF" MOCK_MODE="var_error" \
+        "$REPO_DIR/modules/Security.sh" > "$TMPDIR/sec_varerr.out" 2>&1
+    RC=$?
+    set -e
+    [[ "$RC" -eq 1 ]] || { echo "Expected exit 1 on SHOW VARIABLES failure, got $RC"; exit 1; }
+    VARERR_REPORT="$(ls -1t "$TMPDIR/audits"/Security_Report_*.txt | head -n 1)"
+    grep -q "STATUS: ERROR - Failed to query server variable local_infile" "$VARERR_REPORT" || { echo "Expected STATUS: ERROR for local_infile"; cat "$VARERR_REPORT"; exit 1; }
+    grep -q "STATUS: ERROR - Failed to query server variable bind_address" "$VARERR_REPORT" || { echo "Expected STATUS: ERROR for bind_address"; cat "$VARERR_REPORT"; exit 1; }
 
     # 4. MySQL 8 dynamic privilege finding detected
     set +e

@@ -78,7 +78,7 @@ if [[ ! "$FRAG_RATIO" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
     exit 1
 fi
 
-if [[ "${DRY_RUN,,}" != "true" ]]; then
+if ! is_true "$DRY_RUN"; then
     acquire_lock "maintenance"
 fi
 
@@ -134,21 +134,20 @@ if [[ ${#MISSING_PK_TABLES[@]} -eq 0 ]]; then
 else
     log_warn "The following tables in '$TARGET_DB_FINAL' lack a Primary Key:"
     for TBL in "${MISSING_PK_TABLES[@]}"; do
-        printf '  - %s\n' "$TBL"
+        log_detail "- $TBL"
     done
-    echo "Consider adding an explicit Primary Key (e.g. AUTO_INCREMENT) to these tables."
+    log_info "Consider adding an explicit Primary Key (e.g. AUTO_INCREMENT) to these tables."
 fi
 
 # 2. Fragmentation Analysis & Conditional Optimization
 MIN_DATA_FREE_HR="$(format_bytes "$MIN_DATA_FREE")"
-log_info "Fragmentation analysis (thresholds: data_free > ${MIN_DATA_FREE_HR} and data_free / (data_length + index_length) > ${FRAG_RATIO})"
+log_info "Fragmentation analysis (thresholds: data_free > ${MIN_DATA_FREE_HR} and data_free / (data_length + index_length + data_free) > ${FRAG_RATIO})"
 
 OPTIMIZABLE_ENGINES="'innodb', 'myisam', 'aria'"
-INNODB_FILTER=""
 FILE_PER_TABLE="$(db_exec -N -B -e "SELECT @@innodb_file_per_table" 2>/dev/null || true)"
 if [[ "$FILE_PER_TABLE" == "0" || "${FILE_PER_TABLE^^}" == "OFF" ]]; then
     log_warn "innodb_file_per_table is OFF: data_free reflects the shared tablespace and OPTIMIZE TABLE will not shrink ibdata1. Skipping InnoDB tables."
-    INNODB_FILTER="AND engine <> 'InnoDB'"
+    OPTIMIZABLE_ENGINES="'myisam', 'aria'"
 fi
 
 # On MySQL 8.0+, disable 24h information_schema stats cache for this session so data_free is fresh
@@ -167,10 +166,9 @@ if ! RAW_FRAG="$(db_exec -N -B -e "
     WHERE table_schema = '${DB_SQL}'
       AND table_type = 'BASE TABLE'
       AND LOWER(COALESCE(engine, '')) IN (${OPTIMIZABLE_ENGINES})
-      AND (data_length + index_length) > 0
+      AND (data_length + index_length + data_free) > 0
       AND data_free > ${MIN_DATA_FREE}
-      AND (data_free / (data_length + index_length)) > ${FRAG_RATIO}
-      ${INNODB_FILTER}
+      AND (data_free / (data_length + index_length + data_free)) > ${FRAG_RATIO}
     ORDER BY data_free DESC;")"; then
     log_err "Failed to query table fragmentation for '$TARGET_DB_FINAL'."
     exit 1
@@ -186,14 +184,14 @@ done <<< "$RAW_FRAG"
 
 if [[ ${#FRAGMENTED_TABLES[@]} -eq 0 ]]; then
     log_ok "No tables exceed fragmentation thresholds. No optimization needed."
-elif [[ "${DRY_RUN,,}" == "true" ]]; then
+elif is_true "$DRY_RUN"; then
     log_info "[DRY-RUN]: Found ${#FRAGMENTED_TABLES[@]} table(s) eligible for OPTIMIZE TABLE (no changes made):"
     for INFO in "${FRAGMENTED_INFO[@]}"; do
-        printf '  - %s\n' "$INFO"
+        log_detail "- $INFO"
     done
 else
     OPT_CMD="OPTIMIZE TABLE"
-    if [[ "${OPTIMIZE_LOCAL,,}" == "true" ]]; then
+    if is_true "$OPTIMIZE_LOCAL"; then
         OPT_CMD="OPTIMIZE LOCAL TABLE"
         log_info "Using OPTIMIZE LOCAL TABLE (NO_WRITE_TO_BINLOG enabled)."
     fi
@@ -211,9 +209,7 @@ else
 
         if [[ "$OPT_RC" -ne 0 ]]; then
             log_err "${OPT_CMD} failed for '$TBL' (exit code: $OPT_RC)"
-            if [[ -s "$ERR_LOG" ]]; then
-                sed 's/^/  /' "$ERR_LOG" >&2
-            fi
+            log_err_file "$ERR_LOG"
             HAS_FAILURES=1
             continue
         fi

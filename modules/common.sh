@@ -47,6 +47,29 @@ log_success() { printf '[SUCCESS]: %s\n' "$*"; _write_log_line "SUCCESS" "$*"; }
 log_warn()    { printf '[WARN]: %s\n' "$*" >&2; _write_log_line "WARN" "$*"; }
 log_err()     { printf '[ERR]: %s\n' "$*" >&2; _write_log_line "ERR" "$*"; }
 
+# Log an indented detail line both to stdout and to the active module log file
+log_detail() {
+    printf '  %s\n' "$*"
+    _write_log_line "DETAIL" "$*"
+}
+
+# Log every line from an error file to stderr and to the active module log file
+log_err_file() {
+    local err_file="$1"
+    [[ -s "$err_file" ]] || return 0
+    local line
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        printf '  %s\n' "$line" >&2
+        _write_log_line "ERR" "  $line"
+    done < "$err_file"
+}
+
+# Uniform boolean helper for config values and environment flags
+is_true() {
+    local val="${1:-}"
+    [[ "${val,,}" == "true" || "$val" == "1" || "${val,,}" == "yes" ]]
+}
+
 # Ensure essential runtime directories exist with restricted permissions (skipped on external read-only installs)
 init_suite() {
     local force="${1:-false}"
@@ -76,7 +99,7 @@ init_module_log() {
     fi
 }
 
-# Acquire a non-blocking exclusive flock to prevent overlapping cron executions
+# Acquire a non-blocking exclusive flock scoped per user and per configuration file
 acquire_lock() {
     local lock_name="$1"
     if ! command -v flock >/dev/null 2>&1; then
@@ -86,13 +109,24 @@ acquire_lock() {
 
     local lock_dir="${LOG_DIR:-${SUITE_DIR}/logs}"
     if ! ( umask 077; mkdir -p "$lock_dir" ) 2>/dev/null || [[ ! -w "$lock_dir" ]]; then
-        lock_dir="${TMPDIR:-/tmp}"
+        lock_dir="${TMPDIR:-/tmp}/mariadb-swissknife-$(id -u)"
+        ( umask 077; mkdir -p "$lock_dir" ) 2>/dev/null || lock_dir="${TMPDIR:-/tmp}"
     fi
-    _LOCK_FILE="${lock_dir}/.mariadb_swissknife_${lock_name}.lock"
+
+    # Scope lock by CONFIG_FILE checksum + UID so independent profiles/users do not collide
+    local cfg_tag
+    cfg_tag="$(printf '%s' "$CONFIG_FILE" | cksum | awk '{print $1}')"
+    _LOCK_FILE="${lock_dir}/.mariadb_swissknife_${lock_name}_$(id -u)_${cfg_tag}.lock"
+
+    (
+        umask 077
+        : >> "$_LOCK_FILE"
+        chmod 600 "$_LOCK_FILE" 2>/dev/null || true
+    )
 
     exec {_LOCK_FD}>"$_LOCK_FILE"
     if ! flock -n "$_LOCK_FD"; then
-        log_err "Another '${lock_name}' instance is already running (lock: $_LOCK_FILE). Aborting."
+        log_err "Another '${lock_name}' instance is already running for this configuration (lock: $_LOCK_FILE). Aborting."
         exit 1
     fi
 }
@@ -225,6 +259,14 @@ read_cnf_value() {
     return 1
 }
 
+# Trim leading/trailing whitespace from a string
+_trim_ws() {
+    local s="$1"
+    s="${s#"${s%%[![:space:]]*}"}"
+    s="${s%"${s##*[![:space:]]}"}"
+    printf '%s' "$s"
+}
+
 # Migrate legacy root-level configuration files into config/ (including old plaintext mariadb.conf)
 migrate_legacy_config() {
     if [[ "$CONFIG_FILE" != "$DEFAULT_CONFIG_FILE" || -f "$CONFIG_FILE" ]]; then
@@ -247,9 +289,9 @@ migrate_legacy_config() {
         chmod 600 "$DEFAULT_CLIENT_CNF" 2>/dev/null || true
     fi
 
-    # Read legacy config in a subshell to check whether it used old inline MYSQL_PASSWORD format
+    # Always parse and strip legacy inline credentials if MYSQL_USER/MYSQL_PASSWORD are present
     local has_inline_creds="false"
-    if grep -qE '^[[:space:]]*MYSQL_USER=' "$legacy_conf" && [[ ! -f "$DEFAULT_CLIENT_CNF" ]]; then
+    if grep -qE '^[[:space:]]*(MYSQL_USER|MYSQL_PASSWORD)=' "$legacy_conf"; then
         has_inline_creds="true"
     fi
 
@@ -264,15 +306,17 @@ migrate_legacy_config() {
             while IFS= read -r line || [[ -n "$line" ]]; do
                 [[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
                 [[ "$line" == *"="* ]] || continue
-                key="${line%%=*}"
-                val="${line#*=}"
-                key="${key//[[:space:]]/}"
+                key="$(_trim_ws "${line%%=*}")"
+                val="$(_trim_ws "${line#*=}")"
                 if [[ "$val" == \"*\" && ${#val} -ge 2 ]]; then
                     val="${val#\"}"
                     val="${val%\"}"
                 elif [[ "$val" == \'*\' && ${#val} -ge 2 ]]; then
                     val="${val#\'}"
                     val="${val%\'}"
+                else
+                    # Strip trailing inline comments on unquoted values
+                    val="$(_trim_ws "${val%%#*}")"
                 fi
                 case "$key" in
                     MYSQL_USER) MYSQL_USER="$val" ;;
@@ -293,7 +337,9 @@ migrate_legacy_config() {
                 esac
             done < "$legacy_conf"
 
-            write_client_cnf "$DEFAULT_CLIENT_CNF" "$MYSQL_USER" "$MYSQL_PASSWORD" "${MYSQL_HOST:-localhost}" "${MYSQL_PORT:-3306}"
+            if [[ ! -f "$DEFAULT_CLIENT_CNF" ]]; then
+                write_client_cnf "$DEFAULT_CLIENT_CNF" "$MYSQL_USER" "$MYSQL_PASSWORD" "${MYSQL_HOST:-localhost}" "${MYSQL_PORT:-3306}"
+            fi
             [[ -z "$MYSQLCHECK" ]] && MYSQLCHECK="$(find_binary mariadb-check mysqlcheck || true)"
             umask 077
             {

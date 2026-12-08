@@ -54,15 +54,15 @@ case "${1:-}" in
 esac
 
 run_module() {
-    local MOD_SCRIPT="${MODULES_DIR}/$1"
-    if [[ ! -f "$MOD_SCRIPT" ]]; then
-        log_err "Module not found: $MOD_SCRIPT"
+    local mod_script="${MODULES_DIR}/$1"
+    if [[ ! -f "$mod_script" ]]; then
+        log_err "Module not found: $mod_script"
         return 1
     fi
-    if [[ -x "$MOD_SCRIPT" ]]; then
-        "$MOD_SCRIPT"
+    if [[ -x "$mod_script" ]]; then
+        "$mod_script"
     else
-        bash "$MOD_SCRIPT"
+        bash "$mod_script"
     fi
 }
 
@@ -78,13 +78,14 @@ while true; do
     echo "5. Storage Engine Migration"
     echo "6. Exit"
     echo "========================================="
-    if ! read -r -p "Select an option [1-6]: " CHOICE; then
+    choice=""
+    if ! IFS= read -r -p "Select an option [1-6]: " choice; then
         echo ""
         echo "Exiting..."
         exit 0
     fi
 
-    case "$CHOICE" in
+    case "$choice" in
         1) run_module "Setup.sh" || true ;;
         2) run_module "Backup.sh" || true ;;
         3) run_module "Maintenance.sh" || true ;;
@@ -95,10 +96,10 @@ while true; do
             exit 0
             ;;
         *)
-            log_err "Invalid option '$CHOICE'."
+            log_err "Invalid option '$choice'."
             ;;
     esac
 
     echo "Press Enter to return to menu..."
-    read -r || exit 0
+    IFS= read -r || exit 0
 done

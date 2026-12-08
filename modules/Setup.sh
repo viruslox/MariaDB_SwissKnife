@@ -5,6 +5,32 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=common.sh
 source "${SCRIPT_DIR}/common.sh"
 
+usage() {
+    cat <<EOF
+Usage: $(basename "$0") [options]
+
+Interactive setup wizard to configure MariaDB/MySQL credentials and suite settings.
+Existing custom settings (retention, paths, thresholds, CLIENT_CNF) are preserved.
+
+Options:
+  -h, --help    Show this help message
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            log_err "Unknown option '$1'."
+            usage >&2
+            exit 1
+            ;;
+    esac
+done
+
 init_suite
 migrate_legacy_config
 
@@ -135,7 +161,7 @@ get_credentials() {
 }
 
 save_configuration() {
-    local client_cnf="$DEFAULT_CLIENT_CNF"
+    local client_cnf="${EXISTING_CLIENT_CNF:-$DEFAULT_CLIENT_CNF}"
     write_client_cnf "$client_cnf" "$MYSQL_USER" "$MYSQL_PASSWORD" "$MYSQL_HOST" "$MYSQL_PORT" "$MYSQL_SOCKET"
 
     (

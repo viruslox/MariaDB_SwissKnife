@@ -9,13 +9,15 @@ usage() {
     cat <<EOF
 Usage: $(basename "$0") [options]
 
+Performs a read-only security audit on MariaDB/MySQL users, privileges, and server hardening settings.
+
 Options:
-  --strict      Exit with code 2 if one or more security findings are detected
+  --strict      Exit with code 2 if one or more security findings are detected (also via STRICT_MODE=true)
   -h, --help    Show this help message
 EOF
 }
 
-STRICT_MODE="false"
+STRICT_MODE="${STRICT_MODE:-false}"
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --strict)
@@ -88,15 +90,21 @@ EXTERNAL_PLUGINS="'unix_socket', 'socket', 'auth_socket', 'pam', 'gssapi', 'mysq
 
 # Build version-accurate empty-password query
 if [[ "$HAS_GLOBAL_PRIV" == "true" ]]; then
-    # MariaDB 10.4+: inspect mysql.global_priv JSON directly so dual-auth (auth_or) empty passwords are caught too
+    # MariaDB 10.4+: JSON booleans extract as 'true' (not '1'), and auth_or[0] is often '{}'
+    # with alternative auth methods placed at auth_or[1], auth_or[2], etc.
     EMPTY_PWD_QUERY="
         SELECT User,
                Host,
                COALESCE(JSON_VALUE(Priv, '$.plugin'), '') AS Plugin,
-               COALESCE(JSON_VALUE(Priv, '$.auth_or[0].plugin'), '') AS Alt_Plugin
+               COALESCE(
+                   NULLIF(JSON_VALUE(Priv, '$.auth_or[1].plugin'), ''),
+                   NULLIF(JSON_VALUE(Priv, '$.auth_or[0].plugin'), ''),
+                   NULLIF(JSON_VALUE(Priv, '$.auth_or[2].plugin'), ''),
+                   ''
+               ) AS Alt_Plugin
         FROM mysql.global_priv
-        WHERE COALESCE(JSON_VALUE(Priv, '$.is_role'), '0') <> '1'
-          AND COALESCE(JSON_VALUE(Priv, '$.account_locked'), '0') <> '1'
+        WHERE LOWER(COALESCE(JSON_VALUE(Priv, '$.is_role'), '0')) NOT IN ('1', 'true')
+          AND LOWER(COALESCE(JSON_VALUE(Priv, '$.account_locked'), '0')) NOT IN ('1', 'true')
           AND (
               (
                   COALESCE(JSON_VALUE(Priv, '$.plugin'), '') NOT IN (${EXTERNAL_PLUGINS})
@@ -106,6 +114,16 @@ if [[ "$HAS_GLOBAL_PRIV" == "true" ]]; then
                   JSON_VALUE(Priv, '$.auth_or[0].plugin') IS NOT NULL
                   AND COALESCE(JSON_VALUE(Priv, '$.auth_or[0].plugin'), '') NOT IN (${EXTERNAL_PLUGINS})
                   AND COALESCE(JSON_VALUE(Priv, '$.auth_or[0].authentication_string'), '') = ''
+              )
+              OR (
+                  JSON_VALUE(Priv, '$.auth_or[1].plugin') IS NOT NULL
+                  AND COALESCE(JSON_VALUE(Priv, '$.auth_or[1].plugin'), '') NOT IN (${EXTERNAL_PLUGINS})
+                  AND COALESCE(JSON_VALUE(Priv, '$.auth_or[1].authentication_string'), '') = ''
+              )
+              OR (
+                  JSON_VALUE(Priv, '$.auth_or[2].plugin') IS NOT NULL
+                  AND COALESCE(JSON_VALUE(Priv, '$.auth_or[2].plugin'), '') NOT IN (${EXTERNAL_PLUGINS})
+                  AND COALESCE(JSON_VALUE(Priv, '$.auth_or[2].authentication_string'), '') = ''
               )
           );"
 else
@@ -143,6 +161,11 @@ fi
 ROLE_FILTER=""
 if [[ -n "${USER_COLS[is_role]:-}" ]]; then
     ROLE_FILTER="AND COALESCE(is_role, 'N') <> 'Y'"
+fi
+
+ACTIVE_USER_FILTER="$ROLE_FILTER"
+if [[ -n "${USER_COLS[account_locked]:-}" ]]; then
+    ACTIVE_USER_FILTER+=" AND COALESCE(account_locked, 'N') <> 'Y'"
 fi
 
 ( umask 077; mkdir -p "$AUDIT_DIR" )
@@ -193,14 +216,51 @@ run_check() {
     printf '\n'
 }
 
-# Helper: read a single server system variable (returns value or empty on missing)
-get_server_var() {
+# Helper: read a single server system variable into a named variable, returning non-zero on DB error
+fetch_server_var() {
     local var_name="$1"
-    local row
-    row="$(db_exec -N -B -e "SHOW VARIABLES LIKE '${var_name}';" 2>/dev/null || true)"
-    if [[ -n "$row" ]]; then
-        printf '%s' "${row#*$'\t'}"
+    local __out_var="$2"
+    local row="" rc=0
+    : > "$ERR_LOG"
+
+    row="$(db_exec -N -B -e "SHOW VARIABLES LIKE '${var_name}';" 2>"$ERR_LOG")" || rc=$?
+    if [[ "$rc" -ne 0 ]]; then
+        printf -v "$__out_var" '%s' ""
+        return "$rc"
     fi
+
+    if [[ -n "$row" ]]; then
+        printf -v "$__out_var" '%s' "${row#*$'\t'}"
+    else
+        printf -v "$__out_var" '%s' ""
+    fi
+    return 0
+}
+
+report_var_error() {
+    local var_name="$1"
+    local rc="$2"
+    printf 'STATUS: ERROR - Failed to query server variable %s (exit code: %d)\n' "$var_name" "$rc"
+    if [[ -s "$ERR_LOG" ]]; then
+        sed 's/^/  /' "$ERR_LOG"
+    fi
+    printf '\n'
+    AUDIT_ERRORS=$((AUDIT_ERRORS + 1))
+}
+
+# Check if comma-separated bind_address exposes any wildcard interface (0.0.0.0, *, ::)
+is_wildcard_bind_address() {
+    local raw="$1"
+    local addr trimmed
+    local -a addrs=()
+    IFS=',' read -r -a addrs <<< "$raw"
+    for addr in "${addrs[@]}"; do
+        trimmed="$(_trim_ws "$addr")"
+        if [[ "$trimmed" == "0.0.0.0" || "$trimmed" == "*" || "$trimmed" == "::" ]]; then
+            return 0
+        fi
+    done
+    return 1
 }
 
 (
@@ -237,43 +297,59 @@ get_server_var() {
 
     if [[ -n "${USER_COLS[super_priv]:-}" && -n "${USER_COLS[grant_priv]:-}" ]]; then
         run_check \
-            "Checking for wildcard-host ('%') accounts with SUPER or GRANT privileges" \
-            "SELECT User, Host, Super_priv, Grant_priv FROM mysql.user WHERE Host = '%' AND (Super_priv = 'Y' OR Grant_priv = 'Y') ${ROLE_FILTER};" \
-            "No wildcard-host accounts with SUPER/GRANT privileges found" \
-            "Found wildcard-host accounts with elevated privileges:" \
+            "Checking for active wildcard-host ('%') accounts with SUPER or GRANT privileges" \
+            "SELECT User, Host, Super_priv, Grant_priv FROM mysql.user WHERE Host = '%' AND (Super_priv = 'Y' OR Grant_priv = 'Y') ${ACTIVE_USER_FILTER};" \
+            "No active wildcard-host accounts with SUPER/GRANT privileges found" \
+            "Found active wildcard-host accounts with elevated privileges:" \
             "Restrict privileged accounts to specific IPs or private subnets instead of '%'."
     fi
 
     if [[ "$HAS_GLOBAL_GRANTS" == "true" ]]; then
+        if [[ -n "${USER_COLS[account_locked]:-}" ]]; then
+            DYN_GRANTS_QUERY="SELECT g.USER, g.HOST, g.PRIV FROM mysql.global_grants g LEFT JOIN mysql.user u ON g.USER = u.User AND g.HOST = u.Host WHERE g.HOST = '%' AND COALESCE(u.account_locked, 'N') <> 'Y' AND g.PRIV IN ('SYSTEM_USER', 'CONNECTION_ADMIN', 'ROLE_ADMIN', 'BINLOG_ADMIN', 'SERVICE_CONNECTION_ADMIN', 'SESSION_VARIABLES_ADMIN');"
+        else
+            DYN_GRANTS_QUERY="SELECT USER, HOST, PRIV FROM mysql.global_grants WHERE HOST = '%' AND PRIV IN ('SYSTEM_USER', 'CONNECTION_ADMIN', 'ROLE_ADMIN', 'BINLOG_ADMIN', 'SERVICE_CONNECTION_ADMIN', 'SESSION_VARIABLES_ADMIN');"
+        fi
         run_check \
-            "Checking for wildcard-host ('%') accounts with MySQL 8+ dynamic admin privileges" \
-            "SELECT USER, HOST, PRIV FROM mysql.global_grants WHERE HOST = '%' AND PRIV IN ('SYSTEM_USER', 'CONNECTION_ADMIN', 'ROLE_ADMIN', 'BINLOG_ADMIN', 'SERVICE_CONNECTION_ADMIN', 'SESSION_VARIABLES_ADMIN');" \
-            "No wildcard-host accounts with dynamic admin privileges found" \
-            "Found wildcard-host accounts with dynamic admin privileges:" \
+            "Checking for active wildcard-host ('%') accounts with MySQL 8+ dynamic admin privileges" \
+            "$DYN_GRANTS_QUERY" \
+            "No active wildcard-host accounts with dynamic admin privileges found" \
+            "Found active wildcard-host accounts with dynamic admin privileges:" \
             "Restrict accounts with dynamic admin grants to specific hosts or subnets."
     fi
 
-    # Server-level hardening checks
+    # Server-level hardening checks (errors produce STATUS: ERROR, never false PASS)
     printf '[INFO]: Checking server TLS/SSL configuration\n'
-    HAVE_SSL="$(get_server_var have_ssl)"
-    REQ_TLS="$(get_server_var require_secure_transport)"
-    if [[ "${HAVE_SSL^^}" == "YES" ]]; then
-        if [[ "${REQ_TLS^^}" == "ON" || "$REQ_TLS" == "1" ]]; then
-            printf 'STATUS: PASS (TLS/SSL enabled and require_secure_transport=ON)\n\n'
+    HAVE_SSL=""
+    REQ_TLS=""
+    VAR_RC=0
+    if ! fetch_server_var "have_ssl" HAVE_SSL; then
+        VAR_RC=$?
+        report_var_error "have_ssl" "$VAR_RC"
+    elif ! fetch_server_var "require_secure_transport" REQ_TLS; then
+        VAR_RC=$?
+        report_var_error "require_secure_transport" "$VAR_RC"
+    else
+        if [[ "${HAVE_SSL^^}" == "YES" ]]; then
+            if [[ "${REQ_TLS^^}" == "ON" || "$REQ_TLS" == "1" ]]; then
+                printf 'STATUS: PASS (TLS/SSL enabled and require_secure_transport=ON)\n\n'
+            else
+                printf 'STATUS: FAILED - TLS/SSL is enabled (have_ssl=%s) but require_secure_transport is %s\n' "$HAVE_SSL" "${REQ_TLS:-OFF}"
+                printf 'Recommendation: Enable require_secure_transport = ON for remote connections.\n\n'
+                AUDIT_FINDINGS=$((AUDIT_FINDINGS + 1))
+            fi
         else
-            printf 'STATUS: FAILED - TLS/SSL is enabled (have_ssl=%s) but require_secure_transport is %s\n' "$HAVE_SSL" "${REQ_TLS:-OFF}"
-            printf 'Recommendation: Enable require_secure_transport = ON for remote connections.\n\n'
+            printf 'STATUS: FAILED - TLS/SSL is not enabled (have_ssl=%s)\n' "${HAVE_SSL:-unknown}"
+            printf 'Recommendation: Configure TLS certificates and enable SSL/TLS on the server.\n\n'
             AUDIT_FINDINGS=$((AUDIT_FINDINGS + 1))
         fi
-    else
-        printf 'STATUS: FAILED - TLS/SSL is not enabled (have_ssl=%s)\n' "${HAVE_SSL:-unknown}"
-        printf 'Recommendation: Configure TLS certificates and enable SSL/TLS on the server.\n\n'
-        AUDIT_FINDINGS=$((AUDIT_FINDINGS + 1))
     fi
 
     printf '[INFO]: Checking local_infile setting\n'
-    LOCAL_INFILE="$(get_server_var local_infile)"
-    if [[ "${LOCAL_INFILE^^}" == "ON" || "$LOCAL_INFILE" == "1" ]]; then
+    LOCAL_INFILE=""
+    if ! fetch_server_var "local_infile" LOCAL_INFILE; then
+        report_var_error "local_infile" "$?"
+    elif [[ "${LOCAL_INFILE^^}" == "ON" || "$LOCAL_INFILE" == "1" ]]; then
         printf 'STATUS: FAILED - local_infile is enabled (%s)\n' "$LOCAL_INFILE"
         printf 'Recommendation: Set local_infile = OFF in server configuration unless strictly required.\n\n'
         AUDIT_FINDINGS=$((AUDIT_FINDINGS + 1))
@@ -282,8 +358,10 @@ get_server_var() {
     fi
 
     printf '[INFO]: Checking bind_address exposure\n'
-    BIND_ADDR="$(get_server_var bind_address)"
-    if [[ "$BIND_ADDR" == "0.0.0.0" || "$BIND_ADDR" == "*" || "$BIND_ADDR" == "::" ]]; then
+    BIND_ADDR=""
+    if ! fetch_server_var "bind_address" BIND_ADDR; then
+        report_var_error "bind_address" "$?"
+    elif [[ -n "$BIND_ADDR" ]] && is_wildcard_bind_address "$BIND_ADDR"; then
         printf 'STATUS: FAILED - Server listens on all interfaces (bind_address=%s)\n' "$BIND_ADDR"
         printf 'Recommendation: Bind to 127.0.0.1 or a dedicated private interface and enforce firewall rules.\n\n'
         AUDIT_FINDINGS=$((AUDIT_FINDINGS + 1))
@@ -301,7 +379,7 @@ fi
 
 if [[ "$AUDIT_FINDINGS" -ne 0 ]]; then
     log_warn "Audit complete with ${AUDIT_FINDINGS} security finding(s). Check $REPORT_FILE"
-    if [[ "$STRICT_MODE" == "true" ]]; then
+    if is_true "$STRICT_MODE"; then
         exit 2
     fi
 else

@@ -9,19 +9,21 @@ usage() {
     cat <<EOF
 Usage: $(basename "$0") [options]
 
+Performs a bulk storage engine migration for the target database with a verified pre-migration backup.
+
 Options:
   --db <name>        Override target database (also configurable via TARGET_DB env var)
   --engine <name>    Target storage engine (also configurable via TARGET_ENGINE env var; default: InnoDB)
-  --dry-run          List tables that would be migrated without taking a backup or running ALTER TABLE
-  --yes              Skip interactive confirmation for non-transactional engines
+  --dry-run          List tables that would be migrated without taking a backup or running ALTER TABLE (also via DRY_RUN=true)
+  --yes              Skip interactive confirmation for non-transactional engines (also via AUTO_YES=true)
   -h, --help         Show this help message
 EOF
 }
 
 CLI_DB=""
 CLI_ENGINE=""
-DRY_RUN="false"
-AUTO_YES="false"
+DRY_RUN="${DRY_RUN:-false}"
+AUTO_YES="${AUTO_YES:-false}"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -79,6 +81,10 @@ if [[ "$TARGET_DB_FINAL" == *"/"* || "$TARGET_DB_FINAL" == *".."* || "$TARGET_DB
     exit 1
 fi
 
+if ! is_true "$DRY_RUN"; then
+    acquire_lock "storage_engine"
+fi
+
 if ! check_db_connection "$TARGET_DB_FINAL"; then
     exit 1
 fi
@@ -130,29 +136,7 @@ fi
 TARGET_ENGINE_FINAL="${SUPPORTED_ENGINES[$REQ_LOWER]}"
 DB_SQL="$(escape_sql_literal "$TARGET_DB_FINAL")"
 
-# Warn and ask confirmation when migrating to a non-transactional engine (checks both local and cross-DB FKs)
-if [[ "${ENGINE_TRANSACTIONS[$REQ_LOWER]}" != "YES" ]]; then
-    FK_COUNT="$(db_exec -N -B -e "
-        SELECT COUNT(*)
-        FROM information_schema.KEY_COLUMN_USAGE
-        WHERE (TABLE_SCHEMA = '${DB_SQL}' OR REFERENCED_TABLE_SCHEMA = '${DB_SQL}')
-          AND REFERENCED_TABLE_NAME IS NOT NULL;" 2>/dev/null || echo "0")"
-
-    log_warn "Engine '$TARGET_ENGINE_FINAL' does NOT support ACID transactions or Foreign Keys."
-    if [[ "$FK_COUNT" =~ ^[0-9]+$ ]] && (( FK_COUNT > 0 )); then
-        log_warn "Found ${FK_COUNT} Foreign Key reference(s) involving '$TARGET_DB_FINAL' (including cross-database FKs) that may block or break migration!"
-    fi
-    log_warn "Note: modules/Backup.sh uses --single-transaction, which only guarantees consistent dumps on transactional engines (e.g. InnoDB)."
-    if [[ "$DRY_RUN" != "true" && "$AUTO_YES" != "true" ]]; then
-        read_prompt "Are you sure you want to migrate '${TARGET_DB_FINAL}' to '${TARGET_ENGINE_FINAL}'? [y/N]: " CONFIRM
-        if [[ ! "$CONFIRM" =~ ^[Yy]$ ]]; then
-            log_info "Migration aborted by user."
-            exit 0
-        fi
-    fi
-fi
-
-# Fetch base tables, skip those already using TARGET_ENGINE_FINAL, and detect non-transactional sources
+# Inspect tables FIRST so we never prompt for confirmation when there is nothing to migrate
 if ! RAW_TABLES="$(db_exec -N -B -e "
     SELECT TABLE_NAME, COALESCE(ENGINE, '')
     FROM information_schema.TABLES
@@ -194,10 +178,32 @@ fi
 
 log_info "Found ${#TABLES_TO_ALTER[@]} table(s) to migrate to '$TARGET_ENGINE_FINAL' (${SKIPPED_COUNT} already on '$TARGET_ENGINE_FINAL')."
 
-if [[ "$DRY_RUN" == "true" ]]; then
+# Warn and ask confirmation when migrating to a non-transactional engine (checks both local and cross-DB FKs)
+if [[ "${ENGINE_TRANSACTIONS[$REQ_LOWER]}" != "YES" ]]; then
+    FK_COUNT="$(db_exec -N -B -e "
+        SELECT COUNT(*)
+        FROM information_schema.KEY_COLUMN_USAGE
+        WHERE (TABLE_SCHEMA = '${DB_SQL}' OR REFERENCED_TABLE_SCHEMA = '${DB_SQL}')
+          AND REFERENCED_TABLE_NAME IS NOT NULL;" 2>/dev/null || echo "0")"
+
+    log_warn "Engine '$TARGET_ENGINE_FINAL' does NOT support ACID transactions or Foreign Keys."
+    if [[ "$FK_COUNT" =~ ^[0-9]+$ ]] && (( FK_COUNT > 0 )); then
+        log_warn "Found ${FK_COUNT} Foreign Key reference(s) involving '$TARGET_DB_FINAL' (including cross-database FKs) that may block or break migration!"
+    fi
+    log_warn "Note: modules/Backup.sh uses --single-transaction, which only guarantees consistent dumps on transactional engines (e.g. InnoDB)."
+    if ! is_true "$DRY_RUN" && ! is_true "$AUTO_YES"; then
+        read_prompt "Are you sure you want to migrate ${#TABLES_TO_ALTER[@]} table(s) in '${TARGET_DB_FINAL}' to '${TARGET_ENGINE_FINAL}'? [y/N]: " CONFIRM
+        if [[ ! "$CONFIRM" =~ ^[Yy]$ ]]; then
+            log_info "Migration aborted by user."
+            exit 0
+        fi
+    fi
+fi
+
+if is_true "$DRY_RUN"; then
     log_info "[DRY-RUN]: Tables that would be converted to '$TARGET_ENGINE_FINAL':"
     for TABLE in "${TABLES_TO_ALTER[@]}"; do
-        printf '  - %s\n' "$TABLE"
+        log_detail "- $TABLE"
     done
     exit 0
 fi
@@ -233,9 +239,7 @@ DUMP_RC=0
 
 if [[ "$DUMP_RC" -ne 0 || ! -s "$TMP_DUMP" ]]; then
     log_err "Pre-migration backup failed (exit code: $DUMP_RC). Aborting without modifying any tables!"
-    if [[ -s "$ERR_LOG" ]]; then
-        sed 's/^/  /' "$ERR_LOG" >&2
-    fi
+    log_err_file "$ERR_LOG"
     exit 1
 fi
 
@@ -243,8 +247,14 @@ mv "$TMP_DUMP" "$DUMP_FILE"
 chmod 600 "$DUMP_FILE"
 
 MY_GZIP="$(find_binary gzip || true)"
-if [[ -n "$MY_GZIP" ]] && "$MY_GZIP" -f "$DUMP_FILE"; then
-    log_ok "Pre-migration backup verified and saved in ${DUMP_FILE}.gz"
+if [[ -n "$MY_GZIP" ]]; then
+    GZIP_ERR=""
+    if GZIP_ERR="$("$MY_GZIP" -f "$DUMP_FILE" 2>&1)"; then
+        log_ok "Pre-migration backup verified and saved in ${DUMP_FILE}.gz"
+    else
+        log_err "Failed to compress pre-migration backup '$DUMP_FILE': $GZIP_ERR. Aborting without modifying any tables!"
+        exit 1
+    fi
 else
     log_ok "Pre-migration backup verified and saved in $DUMP_FILE"
 fi

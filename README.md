@@ -38,9 +38,9 @@ The primary entry point is `MariaDB_SwissKnife.sh`:
 ```
 
 From here, you can access all modules:
-* **Setup & Configuration** (`modules/Setup.sh`): Detect client binaries, verify connectivity, and write `config/MariaDB_SwissKnife.conf` + `config/.mariadb-client.cnf` (supports optional Unix socket path).
-* **Backup Strategy** (`modules/Backup.sh`): Run logical dumps with per-database retention (`DB_DUMP_MIN`, default `5`; `DB_DUMP_EXPIRE`, default `30` days; `BACKUP_INCLUDE_MYSQL_DB`, default `false`).
-* **Maintenance Tasks** (`modules/Maintenance.sh`): Check missing Primary Keys and optimize fragmented tables (`FRAG_RATIO`, default `0.2`; `MIN_DATA_FREE`, default `100MB`). Supports `--db <name>`, `--dry-run`, and `--local`.
+* **Setup & Configuration** (`modules/Setup.sh`): Detect client binaries, verify connectivity, and write `config/MariaDB_SwissKnife.conf` + `config/.mariadb-client.cnf` (supports optional Unix socket path and `-h`/`--help`).
+* **Backup Strategy** (`modules/Backup.sh`): Run logical dumps with per-database retention (`DB_DUMP_MIN`, default `5`; `DB_DUMP_EXPIRE`, default `30` days; `BACKUP_INCLUDE_MYSQL_DB`, default `false`). Supports `--db <name>`, `--dry-run`, and `-h`/`--help`.
+* **Maintenance Tasks** (`modules/Maintenance.sh`): Check missing Primary Keys and optimize fragmented tables (`FRAG_RATIO`, default `0.2` of total allocated space; `MIN_DATA_FREE`, default `100MB`). Supports `--db <name>`, `--dry-run`, and `--local`.
 * **Security Audit** (`modules/Security.sh`): Generate `0600` security audit reports in `audits/`. Supports `--strict` (exit code `2` on findings).
 * **Storage Engine Migration** (`modules/StorageEngine.sh`): Convert tables to a validated engine (default `InnoDB`) after a verified pre-migration backup in `backups/pre_migration/`. Supports `--db <name>`, `--engine <name>`, `--dry-run`, and `--yes`.
 
@@ -54,20 +54,21 @@ To update the tool to the latest version:
 
 ### Automation (Cron & Non-Interactive Mode)
 
-All modules resolve paths relative to the suite directory automatically and guard against overlapping runs with `flock`, so they can be scheduled directly via `crontab -e`:
+All modules resolve paths relative to the suite directory automatically, log persistently to `logs/<module>.log` (`chmod 600`), and write-heavy modules (`Backup.sh`, `Maintenance.sh`, `StorageEngine.sh`) guard against overlapping runs with per-config `flock` locks. Because modules already log to `logs/`, you can discard or keep cron output as preferred:
 
 ```cron
-# Daily Backup at 02:00 AM
-0 2 * * * /path/to/MariaDB_SwissKnife/modules/Backup.sh >> /path/to/MariaDB_SwissKnife/logs/cron_backup.log 2>&1
+# Daily Backup at 02:00 AM (module logs to logs/backup.log)
+0 2 * * * /path/to/MariaDB_SwissKnife/modules/Backup.sh >/dev/null
 
-# Weekly Maintenance (Sunday at 04:00 AM)
-0 4 * * 0 /path/to/MariaDB_SwissKnife/modules/Maintenance.sh --local >> /path/to/MariaDB_SwissKnife/logs/cron_maintenance.log 2>&1
+# Weekly Maintenance (Sunday at 04:00 AM, module logs to logs/maintenance.log)
+0 4 * * 0 /path/to/MariaDB_SwissKnife/modules/Maintenance.sh --local >/dev/null
 ```
 
 Modules also accept overrides for external configs and target databases:
 
 ```bash
 MARIADB_SWISSKNIFE_CONF=/etc/mariadb-swissknife/prod.conf ./modules/Setup.sh
+./modules/Backup.sh --db appdb --dry-run
 ./modules/Maintenance.sh --db appdb --dry-run
 ./modules/StorageEngine.sh --db appdb --engine InnoDB --dry-run
 ./modules/Security.sh --strict
@@ -81,9 +82,9 @@ MARIADB_SWISSKNIFE_CONF=/etc/mariadb-swissknife/prod.conf ./modules/Setup.sh
 
 ## Requirements
 
-* `bash` (4.0+)
+* `bash` (4.4+)
 * `mariadb-client` (or `mysql-client`, providing `mariadb`/`mysql`, `mariadb-dump`/`mysqldump`, and optionally `mariadb-check`/`mysqlcheck`)
-* Standard utilities: `find`, GNU `date`, GNU `stat`, `flock` (optional, for concurrency locking), `gzip` (optional, for compressed backups), `git` (for self-update)
+* Standard utilities: `find`, `cksum`, `awk`, GNU `date`, GNU `stat`, `flock` (optional, for concurrency locking), `gzip` (optional, for compressed backups), `git` (for self-update)
 
 ## Directory Structure
 

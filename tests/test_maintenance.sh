@@ -30,8 +30,12 @@ elif [[ "$SQL" == *"information_schema_stats_expiry"* && "$SQL" == SHOW* ]]; the
     [[ "${MOCK_MYSQL8:-0}" == "1" ]] && printf 'information_schema_stats_expiry\t86400\n'
     exit 0
 elif [[ "$SQL" == *"data_free"* ]]; then
-    if [[ "$SQL" == *"AND engine <> 'InnoDB'"* ]]; then
-        # InnoDB filtered out properly
+    if [[ "$SQL" != *"data_length + index_length + data_free"* ]]; then
+        echo "MOCK ERR: expected allocated-space fragmentation denominator" >&2
+        exit 1
+    fi
+    if [[ "$SQL" == *"IN ('myisam', 'aria')"* ]]; then
+        # InnoDB excluded properly
         exit 0
     fi
     printf 'big_table\tInnoDB\t500.00\t200.00\n'
@@ -100,14 +104,15 @@ MOCK_LOG="$TMPDIR/sql.log"
     set -e
     [[ "$RC" -eq 1 ]] || { echo "Expected exit 1 on conn_fail"; exit 1; }
 
-    # 5. innodb_file_per_table=OFF actually includes AND engine <> 'InnoDB' and skips OPTIMIZE
+    # 5. innodb_file_per_table=OFF excludes 'innodb' from engine list and skips OPTIMIZE
     : > "$MOCK_LOG"
     MARIADB_SWISSKNIFE_CONF="$TEST_CONF" MOCK_FILE_PER_TABLE=0 MOCK_LOG="$MOCK_LOG" \
         "$REPO_DIR/modules/Maintenance.sh" > "$TMPDIR/m3.out" 2>&1
     grep -q "innodb_file_per_table is OFF" "$TMPDIR/m3.out" || { echo "Missing innodb_file_per_table warning"; exit 1; }
-    grep -q "AND engine <> 'InnoDB'" "$MOCK_LOG" || { echo "Query missing InnoDB filter"; exit 1; }
+    grep -q "IN ('myisam', 'aria')" "$MOCK_LOG" || { echo "Query missing InnoDB exclusion"; exit 1; }
     ! grep -q "SQL: OPTIMIZE" "$MOCK_LOG" || { echo "InnoDB table should not be optimized when file_per_table=0"; exit 1; }
 )
 
 [[ -s "$TMPDIR/logs/maintenance.log" ]] || { echo "maintenance.log not written"; exit 1; }
+grep -q "logs_no_pk" "$TMPDIR/logs/maintenance.log" || { echo "Missing PK table details in maintenance.log"; cat "$TMPDIR/logs/maintenance.log"; exit 1; }
 echo "test_maintenance: PASS"

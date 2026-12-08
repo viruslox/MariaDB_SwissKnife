@@ -195,10 +195,22 @@ ensure_private_dir() {
     done
 }
 
-# Atomically back up a sensitive file to <target>.bak with 0600 permissions (no cp -p TOCTOU or symlink follow)
+# Atomically back up a sensitive file to <target>.bak.<timestamp> with 0600 permissions (no cp -p TOCTOU or symlink follow).
+# Optional $2: variable name to receive the created backup path.
 backup_file_private() {
     local src="$1"
-    [[ -f "$src" ]] || return 0
+    local __out_var="${2:-}"
+    [[ -f "$src" ]] || {
+        [[ -n "$__out_var" ]] && printf -v "$__out_var" '%s' ""
+        return 0
+    }
+    local ts bak_path idx=1
+    ts="$(date +%Y%m%d_%H%M%S)"
+    bak_path="${src}.bak.${ts}"
+    while [[ -e "$bak_path" ]]; do
+        bak_path="${src}.bak.${ts}.${idx}"
+        idx=$((idx + 1))
+    done
     (
         umask 077
         local dir tmp_bak
@@ -207,9 +219,13 @@ backup_file_private() {
         trap 'rm -f "$tmp_bak"' EXIT
         cat -- "$src" > "$tmp_bak" || exit 1
         chmod 600 "$tmp_bak" || exit 1
-        mv -f -- "$tmp_bak" "${src}.bak" || exit 1
+        mv -f -- "$tmp_bak" "$bak_path" || exit 1
         tmp_bak=""
-    )
+    ) || return 1
+    _LAST_BACKUP_FILE="$bak_path"
+    if [[ -n "$__out_var" ]]; then
+        printf -v "$__out_var" '%s' "$bak_path"
+    fi
 }
 
 # Shared self-update via git pull --ff-only
@@ -403,7 +419,7 @@ escape_cnf_value() {
 }
 
 # Write a [client] option file atomically and safely (umask 077 prevents world-readable race condition).
-# Pass $7="true" to atomically back up any pre-existing file to <target>.bak (chmod 600) before overwriting.
+# Pass $7="true" to atomically back up any pre-existing file to <target>.bak.<timestamp> (chmod 600) before overwriting.
 write_client_cnf() {
     local target="$1"
     local user="$2"
@@ -413,17 +429,17 @@ write_client_cnf() {
     local socket="${6:-}"
     local backup_existing="${7:-false}"
 
+    _LAST_CNF_BACKUP=""
     if [[ "$backup_existing" == "true" && -f "$target" ]]; then
-        backup_file_private "$target"
+        backup_file_private "$target" _LAST_CNF_BACKUP || return 1
     fi
 
     (
-        set -e
         umask 077
         local target_dir tmp_file
         target_dir="$(dirname -- "$target")"
-        mkdir -p "$target_dir"
-        tmp_file="$(mktemp "${target_dir}/.mariadb-cnf.XXXXXX")"
+        mkdir -p "$target_dir" || exit 1
+        tmp_file="$(mktemp "${target_dir}/.mariadb-cnf.XXXXXX")" || exit 1
         trap 'rm -f "$tmp_file"' EXIT
         {
             printf '# MariaDB SwissKnife client credentials (auto-generated)\n'
@@ -435,10 +451,10 @@ write_client_cnf() {
             if [[ -n "$socket" ]]; then
                 printf 'socket="%s"\n' "$(escape_cnf_value "$socket")"
             fi
-        } > "$tmp_file"
-        chmod 600 "$tmp_file"
-        mv -f "$tmp_file" "$target"
-        trap - EXIT
+        } > "$tmp_file" || exit 1
+        chmod 600 "$tmp_file" || exit 1
+        mv -f "$tmp_file" "$target" || exit 1
+        tmp_file=""
     )
 }
 

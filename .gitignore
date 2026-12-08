@@ -3,6 +3,7 @@
 *.cnf
 .*.cnf
 *.bak
+*.bak.*
 
 # Runtime output directories
 config/

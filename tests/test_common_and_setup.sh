@@ -65,7 +65,9 @@ grep -q 'password="p@ss\$1`id`\\"q\\"\\\\ end"' "$CNF_PATH" || { echo "Password 
 grep -q 'socket="/run/mysqld/mysqld.sock"' "$CNF_PATH" || { echo "Socket missing in cnf"; cat "$CNF_PATH"; exit 1; }
 [[ -f "$DATA_PATH/logs/setup.log" ]] || { echo "setup.log not created in VLX_DATA_HOME/MariaDB_SwissKnife/logs/"; exit 1; }
 
-# 3b. Customize retention/paths and custom CLIENT_CNF, re-run Setup.sh -> verify all custom values are preserved AND .bak files (0600) are created!
+# 3b. Customize retention/paths and custom CLIENT_CNF, re-run Setup.sh:
+#     First decline overwrite ('n') -> verify existing config/credentials stay untouched;
+#     Then confirm overwrite ('y') -> verify custom values are preserved AND timestamped .bak.<ts> files (0600) are created!
 CUSTOM_CNF="$VLX_CONF_HOME/MariaDB_SwissKnife/.custom-client.cnf"
 cp "$CNF_PATH" "$CUSTOM_CNF"
 chmod 600 "$CUSTOM_CNF"
@@ -73,7 +75,14 @@ sed -i "s|^CLIENT_CNF=.*|CLIENT_CNF=$(printf '%q' "$CUSTOM_CNF")|" "$CONF_PATH"
 sed -i 's/^DB_DUMP_MIN=.*/DB_DUMP_MIN=14/' "$CONF_PATH"
 sed -i 's/^DB_DUMP_EXPIRE=.*/DB_DUMP_EXPIRE=90/' "$CONF_PATH"
 sed -i 's/^OPTIMIZE_LOCAL=.*/OPTIMIZE_LOCAL=true/' "$CONF_PATH"
-printf '\nnewpass\n\n\n\n\n\n' \
+
+printf '\nwrongpass\n\n\n\n\n\nn\n' \
+    | PATH="$TMPDIR/bin:$PATH" "$WORK_SUITE/modules/Setup.sh" > "$TMPDIR/setup2_abort.out" 2>&1
+grep -q 'Overwrite cancelled' "$TMPDIR/setup2_abort.out" || { echo "Expected overwrite cancellation message"; cat "$TMPDIR/setup2_abort.out"; exit 1; }
+grep -q 'password="p@ss' "$CUSTOM_CNF" || { echo "Declined overwrite clobbered custom CLIENT_CNF!"; exit 1; }
+[[ -z "$(find "$(dirname "$CONF_PATH")" -maxdepth 1 -name '*.bak.*')" ]] || { echo "Declined overwrite should not create .bak files"; exit 1; }
+
+printf '\nnewpass\n\n\n\n\n\ny\n' \
     | PATH="$TMPDIR/bin:$PATH" "$WORK_SUITE/modules/Setup.sh" > "$TMPDIR/setup2.out" 2>&1
 (
     set -euo pipefail
@@ -86,19 +95,23 @@ printf '\nnewpass\n\n\n\n\n\n' \
     [[ "$OPTIMIZE_LOCAL" == "true" ]] || { echo "OPTIMIZE_LOCAL wiped: $OPTIMIZE_LOCAL"; exit 1; }
 )
 grep -q 'password="newpass"' "$CUSTOM_CNF" || { echo "Updated password not written to custom CLIENT_CNF"; exit 1; }
-[[ -f "${CONF_PATH}.bak" && "$(stat -c '%a' "${CONF_PATH}.bak")" == "600" ]] || { echo "Missing or insecure .conf.bak after re-Setup"; exit 1; }
-[[ -f "${CUSTOM_CNF}.bak" && "$(stat -c '%a' "${CUSTOM_CNF}.bak")" == "600" ]] || { echo "Missing or insecure .cnf.bak after re-Setup"; exit 1; }
-grep -q 'password="p@ss' "${CUSTOM_CNF}.bak" || { echo "Old password missing in .cnf.bak"; exit 1; }
+CONF_BAK="$(find "$(dirname "$CONF_PATH")" -maxdepth 1 -name 'MariaDB_SwissKnife.conf.bak.*' | head -n 1)"
+CNF_BAK="$(find "$(dirname "$CUSTOM_CNF")" -maxdepth 1 -name '.custom-client.cnf.bak.*' | head -n 1)"
+[[ -n "$CONF_BAK" && "$(stat -c '%a' "$CONF_BAK")" == "600" ]] || { echo "Missing or insecure .conf.bak.<ts> after re-Setup"; ls -la "$(dirname "$CONF_PATH")"; exit 1; }
+[[ -n "$CNF_BAK" && "$(stat -c '%a' "$CNF_BAK")" == "600" ]] || { echo "Missing or insecure .cnf.bak.<ts> after re-Setup"; ls -la "$(dirname "$CUSTOM_CNF")"; exit 1; }
+grep -q 'password="p@ss' "$CNF_BAK" || { echo "Old password missing in .cnf.bak.<ts>"; exit 1; }
 
 # 3c. External MARIADB_SWISSKNIFE_CONF must NOT overwrite main suite's .mariadb-client.cnf or pollute VLX_DATA_HOME
+#     Also verify empty password on remote TCP host prints an explicit warning
 EXT_DIR="$TMPDIR/ext_profile"
 EXT_DATA="$TMPDIR/ext_data"
 mkdir -p "$EXT_DIR"
 EXT_CONF="$EXT_DIR/prod.conf"
 EXT_VLX_DATA="$TMPDIR/fresh_vlx_data"
-printf 'produser\nprodpass\nproddb\n10.0.0.5\n3306\n\n%s/\n' "$EXT_DATA" \
+printf 'produser\n\nproddb\n10.0.0.5\n3306\n\n%s/\n' "$EXT_DATA" \
     | PATH="$TMPDIR/bin:$PATH" VLX_DATA_HOME="$EXT_VLX_DATA" MARIADB_SWISSKNIFE_CONF="$EXT_CONF" \
       "$WORK_SUITE/modules/Setup.sh" > "$TMPDIR/setup_ext.out" 2>&1
+grep -q "Empty password specified for non-local host '10.0.0.5:3306'" "$TMPDIR/setup_ext.out" || { echo "Expected empty-password remote host warning"; cat "$TMPDIR/setup_ext.out"; exit 1; }
 [[ -f "$EXT_DIR/.prod.cnf" ]] || { echo "External profile cnf not created adjacent to prod.conf"; ls -la "$EXT_DIR"; exit 1; }
 grep -q 'user="admin"' "$CNF_PATH" || { echo "Main suite .mariadb-client.cnf was clobbered!"; exit 1; }
 grep -q 'user="produser"' "$EXT_DIR/.prod.cnf" || { echo "External cnf missing produser"; exit 1; }
@@ -108,7 +121,7 @@ grep -q 'user="produser"' "$EXT_DIR/.prod.cnf" || { echo "External cnf missing p
 # 3c2. Re-running Setup.sh with ~/ data dir expands tilde cleanly and updates BACKUP_DIR/AUDIT_DIR/LOG_DIR
 FAKE_HOME="$TMPDIR/fake_home"
 mkdir -p "$FAKE_HOME"
-printf '\n\n\n\n\n\n~/custom_mdb_data/\n' \
+printf '\n\n\n\n\n\n~/custom_mdb_data/\ny\n' \
     | HOME="$FAKE_HOME" PATH="$TMPDIR/bin:$PATH" MARIADB_SWISSKNIFE_CONF="$EXT_CONF" \
       "$WORK_SUITE/modules/Setup.sh" > "$TMPDIR/setup_tilde.out" 2>&1
 (

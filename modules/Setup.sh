@@ -193,6 +193,10 @@ get_credentials() {
         log_warn "Note: MariaDB/MySQL clients ignore port '${MYSQL_PORT}' when host is 'localhost' (Unix socket is used). Use '127.0.0.1' for TCP."
     fi
 
+    if [[ -z "$MYSQL_PASSWORD" && "$MYSQL_HOST" != "localhost" && -z "$MYSQL_SOCKET" ]]; then
+        log_warn "Empty password specified for non-local host '${MYSQL_HOST}:${MYSQL_PORT}'. Ensure the remote server intentionally permits passwordless/plugin authentication."
+    fi
+
     local cur_data_base new_data_base="" norm_new=""
     cur_data_base="$(_canonicalize_path "$(dirname -- "$EXISTING_BACKUP_DIR")")"
     read_prompt "Data Directory for backups/audits/logs (press Enter to keep '${cur_data_base}'): " new_data_base
@@ -215,13 +219,25 @@ save_configuration() {
     [[ -f "$client_cnf" ]] && had_cnf="true"
     [[ -f "$CONFIG_FILE" ]] && had_conf="true"
 
+    if [[ "$had_conf" == "true" || "$had_cnf" == "true" ]]; then
+        local confirm_overwrite=""
+        log_warn "Existing configuration/credentials detected:"
+        [[ "$had_conf" == "true" ]] && log_detail "Config:      $CONFIG_FILE"
+        [[ "$had_cnf" == "true" ]]  && log_detail "Credentials: $client_cnf"
+        read_prompt "Overwrite existing configuration/credentials? (timestamped .bak backups will be created) [y/N]: " confirm_overwrite false \
+            "Non-interactive mode: cannot confirm overwriting existing configuration/credentials."
+        if [[ ! "$confirm_overwrite" =~ ^[Yy]([Ee][Ss])?$ ]]; then
+            log_info "Overwrite cancelled. Existing configuration and credentials were left untouched."
+            return 1
+        fi
+    fi
+
     # Stage CONFIG_FILE first so both files stay consistent on disk errors
-    local cfg_dir tmp_conf=""
+    local cfg_dir tmp_conf="" conf_bak="" cnf_bak=""
     cfg_dir="$(dirname -- "$CONFIG_FILE")"
     ensure_private_dir "$cfg_dir"
     tmp_conf="$(umask 077 && mktemp "${cfg_dir}/.mariadb-conf.XXXXXX")"
     (
-        set -e
         umask 077
         {
             printf '# MariaDB SwissKnife Configuration\n'
@@ -250,8 +266,8 @@ save_configuration() {
             printf '# Security Audit & Logs Settings\n'
             printf 'AUDIT_DIR=%q\n' "$EXISTING_AUDIT_DIR"
             printf 'LOG_DIR=%q\n' "$EXISTING_LOG_DIR"
-        } > "$tmp_conf"
-        chmod 600 "$tmp_conf"
+        } > "$tmp_conf" || exit 1
+        chmod 600 "$tmp_conf" || exit 1
     ) || {
         rm -f "$tmp_conf"
         log_err "Failed to stage configuration file '$CONFIG_FILE'."
@@ -263,9 +279,14 @@ save_configuration() {
         log_err "Failed to write credentials file '$client_cnf'."
         exit 1
     }
+    cnf_bak="${_LAST_CNF_BACKUP:-}"
 
     if [[ "$had_conf" == "true" ]]; then
-        backup_file_private "$CONFIG_FILE"
+        backup_file_private "$CONFIG_FILE" conf_bak || {
+            rm -f "$tmp_conf"
+            log_err "Failed to back up existing configuration file '$CONFIG_FILE'."
+            exit 1
+        }
     fi
     mv -f "$tmp_conf" "$CONFIG_FILE"
 
@@ -273,11 +294,11 @@ save_configuration() {
     LOG_DIR="$EXISTING_LOG_DIR"
     init_module_log "setup"
 
-    if [[ "$had_conf" == "true" ]]; then
-        log_info "Previous configuration backed up (chmod 600) to: ${CONFIG_FILE}.bak"
+    if [[ -n "$conf_bak" ]]; then
+        log_info "Previous configuration backed up (chmod 600) to: ${conf_bak}"
     fi
-    if [[ "$had_cnf" == "true" ]]; then
-        log_info "Previous credentials backed up (chmod 600) to: ${client_cnf}.bak"
+    if [[ -n "$cnf_bak" ]]; then
+        log_info "Previous credentials backed up (chmod 600) to: ${cnf_bak}"
     fi
     log_info "Configuration saved in: $CONFIG_FILE"
     log_info "Credentials saved (chmod 600) in: $client_cnf"
@@ -328,8 +349,9 @@ while true; do
         if [[ -z "$DATABASE" ]]; then
             log_warn "No default database configured. modules/Maintenance.sh and modules/StorageEngine.sh require DATABASE (or --db)."
         fi
-        save_configuration
-        log_success "Setup completed."
+        if save_configuration; then
+            log_success "Setup completed."
+        fi
         break
     else
         read_prompt "Do you want to retry? [Y/n]: " REPLY

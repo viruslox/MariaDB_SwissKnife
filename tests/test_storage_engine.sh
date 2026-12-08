@@ -133,6 +133,15 @@ MOCK_LOG="$TMPDIR/calls.log"
     set -e
     [[ "$RC" -eq 1 ]] || { echo "Expected exit 1 on ALTER failure"; exit 1; }
     grep -q "exit code: 1" "$TMPDIR/s5.out" || { echo "Expected real exit code 1"; cat "$TMPDIR/s5.out"; exit 1; }
+
+    # 8. Non-interactive (/dev/null) without --engine or without --yes for Aria must exit 1 (never silent exit 0 in cron)
+    set +e
+    MARIADB_SWISSKNIFE_CONF="$TEST_CONF" "$REPO_DIR/modules/StorageEngine.sh" </dev/null >"$TMPDIR/s_notty1.out" 2>&1
+    RC_NT1=$?
+    MARIADB_SWISSKNIFE_CONF="$TEST_CONF" "$REPO_DIR/modules/StorageEngine.sh" --engine Aria </dev/null >"$TMPDIR/s_notty2.out" 2>&1
+    RC_NT2=$?
+    set -e
+    [[ "$RC_NT1" -eq 1 && "$RC_NT2" -eq 1 ]] || { echo "Expected exit 1 on non-TTY missing engine/yes (got $RC_NT1, $RC_NT2)"; exit 1; }
 )
 
 [[ -s "$TMPDIR/logs/storage_engine.log" ]] || { echo "storage_engine.log not written"; exit 1; }

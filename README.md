@@ -6,7 +6,8 @@ Designed for **User-Space** usage (no root required), centralized configuration,
 ## Features
 
 * **Interactive Main Menu**: Unified entry point (`MariaDB_SwissKnife.sh`) with safe self-update support (`update` via `git pull --ff-only`).
-* **Isolated & Secure Credentials**: Credentials are stored in `config/.mariadb-client.cnf` (or adjacent `.<profile>.cnf` for external configs) with `0600` permissions and passed via `--defaults-file`, completely isolated from `~/.my.cnf` and never exposed in `ps aux`. Config ownership and permissions are verified (fail-closed) before sourcing.
+* **Standardized VLX_SwissTools Layout**: Settings and credentials live in `~/.VLX_SwissTools/MariaDB_SwissKnife/` (`0700`), completely decoupled from the Git repository, while operational data (`backups/`, `audits/`, `logs/`) defaults to the visible `~/VLX_SwissTools/MariaDB_SwissKnife/` directory (configurable in setup/config). Legacy repo-local configs migrate automatically.
+* **Isolated & Secure Credentials**: Credentials are stored in `~/.VLX_SwissTools/MariaDB_SwissKnife/.mariadb-client.cnf` (or adjacent `.<profile>.cnf` for external configs) with `0600` permissions and passed via `--defaults-file`, completely isolated from `~/.my.cnf` and never exposed in `ps aux`. Config ownership and permissions are verified (fail-closed) before sourcing, and re-running Setup creates `0600` `.bak` backups before overwriting.
 * **Automated Backups**: Atomic logical dumps (`--single-transaction --routines --triggers --events`), `flock` concurrency protection, automatic `gzip` compression when available (under `umask 077`), and safe per-database retention policies with `--dry-run` prediction.
 * **Maintenance**: Detection of missing Primary Keys and conditional `OPTIMIZE TABLE` (or `OPTIMIZE LOCAL TABLE`) with `--dry-run`, `flock` protection, MySQL 8+ stats cache bypass, and `innodb_file_per_table` awareness.
 * **Security Audits**: Version-aware read-only audits for MariaDB 10.4+ (`mysql.global_priv`, including dual-auth), MySQL 8+ (`mysql.global_grants`), and server hardening (`have_ssl`, `require_secure_transport`, `local_infile`, `bind_address` including empty-default/`skip_networking`), generating `0600` reports with optional `--strict` exit code (`2` on findings).
@@ -32,7 +33,7 @@ Designed for **User-Space** usage (no root required), centralized configuration,
    ```bash
    ./MariaDB_SwissKnife.sh
    ```
-   Select **1) Setup & Configuration** to detect client binaries, verify credentials, and create `config/MariaDB_SwissKnife.conf`. Re-running setup preserves existing custom binary paths, directories, retention settings, and thresholds.
+   Select **1) Setup & Configuration** to detect client binaries, verify credentials, choose the data directory, and create `~/.VLX_SwissTools/MariaDB_SwissKnife/MariaDB_SwissKnife.conf`. Re-running setup backs up previous config/credentials to `.bak` (`chmod 600`) and preserves existing custom binary paths, directories, retention settings, and thresholds.
 
 ## Usage
 
@@ -59,11 +60,11 @@ Launch the primary entry point without arguments:
 ```
 
 Available modules:
-* **Setup & Configuration** (`modules/Setup.sh`): Detect/preserve client binaries, verify connectivity, and write `config/MariaDB_SwissKnife.conf` + `config/.mariadb-client.cnf` (supports optional Unix socket path).
+* **Setup & Configuration** (`modules/Setup.sh`): Detect/preserve client binaries, verify connectivity, configure the visible data directory (`~/VLX_SwissTools/MariaDB_SwissKnife`), and write `~/.VLX_SwissTools/MariaDB_SwissKnife/MariaDB_SwissKnife.conf` + `.mariadb-client.cnf` (supports optional Unix socket path and `.bak` backups on re-setup).
 * **Backup Strategy** (`modules/Backup.sh`): Run logical dumps with per-database retention (`DB_DUMP_MIN`, default `5`; `DB_DUMP_EXPIRE`, default `30` days; `BACKUP_INCLUDE_MYSQL_DB`, default `false`). Supports `--db <name>` and `--dry-run`.
 * **Maintenance Tasks** (`modules/Maintenance.sh`): Check missing Primary Keys and optimize fragmented tables (`FRAG_RATIO` in `[0, 1)`, default `0.2`; `MIN_DATA_FREE` in **bytes**, default `104857600` = 100 MB; `OPTIMIZE_LOCAL`, default `false`). Supports `--db <name>`, `--dry-run`, and `--local`.
-* **Security Audit** (`modules/Security.sh`): Generate `0600` security audit reports in `audits/`. Supports `--strict` (exit code `2` on findings).
-* **Storage Engine Migration** (`modules/StorageEngine.sh`): Convert tables to a validated engine (default `InnoDB`) after a verified pre-migration backup in `backups/pre_migration/`. Supports `--db <name>`, `--engine <name>`, `--dry-run`, and `--yes`.
+* **Security Audit** (`modules/Security.sh`): Generate `0600` security audit reports in `AUDIT_DIR`. Supports `--strict` (exit code `2` on findings).
+* **Storage Engine Migration** (`modules/StorageEngine.sh`): Convert tables to a validated engine (default `InnoDB`) after a verified pre-migration backup in `BACKUP_DIR/pre_migration/`. Supports `--db <name>`, `--engine <name>`, `--dry-run`, and `--yes` (fails with exit code `1` in non-TTY/cron mode if required flags are omitted).
 
 ### CLI & Automation
 
@@ -114,30 +115,30 @@ Update to the latest version via `git pull --ff-only` (from CLI or main menu opt
 
 ## Directory Structure
 
-Runtime directories are created on demand with restricted (`0700`) permissions:
+Code and runtime data are strictly separated (overridable via `VLX_CONF_HOME`, `VLX_DATA_HOME`, or `MARIADB_SWISSKNIFE_CONF`):
 
 ```text
-MariaDB_SwissKnife/
-├── MariaDB_SwissKnife.sh       # Main menu & CLI entrypoint
-├── modules/                    # Functional modules and shared library
-│   ├── common.sh               # Shared helpers (mode 644, sourced only)
+~/.VLX_SwissTools/MariaDB_SwissKnife/   # Hidden settings & secrets (dir 0700)
+├── MariaDB_SwissKnife.conf             # Suite configuration (mode 0600, .bak on update)
+└── .mariadb-client.cnf                 # Client credentials (mode 0600, .bak on update)
+
+~/VLX_SwissTools/MariaDB_SwissKnife/    # Visible operational data (configurable in .conf)
+├── backups/                            # Logical dumps & pre_migration/ (dir 0700)
+├── audits/                             # Security audit reports (dir 0700, files 0600)
+└── logs/                               # Module logs & flock files (dir 0700, files 0600)
+
+MariaDB_SwissKnife/                     # Repository (code & tests only)
+├── MariaDB_SwissKnife.sh               # Main menu & CLI entrypoint
+├── modules/                            # Functional modules and shared library
+│   ├── common.sh                       # Shared helpers (mode 644, sourced only)
 │   ├── Setup.sh
 │   ├── Backup.sh
 │   ├── Maintenance.sh
 │   ├── Security.sh
 │   └── StorageEngine.sh
-├── tests/                      # Automated test suite
-│   ├── run_tests.sh
-│   ├── test_entrypoint.sh
-│   ├── test_common_and_setup.sh
-│   ├── test_backup.sh
-│   ├── test_maintenance.sh
-│   ├── test_storage_engine.sh
-│   └── verify_security.sh
-├── config/                     # Runtime configuration & .mariadb-client.cnf (gitignored)
-├── backups/                    # Default backup destination & pre_migration/ (gitignored)
-├── audits/                     # Security audit reports (gitignored)
-└── logs/                       # Module logs & lock files (gitignored)
+└── tests/                              # Automated test suite
+    ├── run_tests.sh
+    └── test_*.sh / verify_security.sh
 ```
 
 ## License

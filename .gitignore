@@ -2,6 +2,7 @@
 *.conf
 *.cnf
 .*.cnf
+*.bak
 
 # Runtime output directories
 config/

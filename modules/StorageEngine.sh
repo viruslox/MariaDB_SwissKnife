@@ -121,6 +121,10 @@ log_info "Available storage engines: ${AVAILABLE_LIST[*]}"
 
 REQUESTED_ENGINE="${CLI_ENGINE:-${TARGET_ENGINE:-}}"
 if [[ -z "$REQUESTED_ENGINE" ]]; then
+    if [[ ! -t 0 ]] && [[ ! -p /dev/stdin ]]; then
+        log_err "Non-interactive mode: specify target storage engine via --engine <name> or TARGET_ENGINE."
+        exit 1
+    fi
     read_prompt "Specify target storage engine (default: InnoDB): " REQUESTED_ENGINE
     REQUESTED_ENGINE="${REQUESTED_ENGINE:-InnoDB}"
 fi
@@ -198,6 +202,10 @@ if [[ "${ENGINE_TRANSACTIONS["$REQ_LOWER"]}" != "YES" ]]; then
     fi
     log_warn "Note: modules/Backup.sh uses --single-transaction, which only guarantees consistent dumps on transactional engines (e.g. InnoDB)."
     if ! is_true "$DRY_RUN" && ! is_true "$AUTO_YES"; then
+        if [[ ! -t 0 ]] && [[ ! -p /dev/stdin ]]; then
+            log_err "Non-interactive mode: pass --yes (or AUTO_YES=true) to confirm migration to non-transactional engine '${TARGET_ENGINE_FINAL}'."
+            exit 1
+        fi
         read_prompt "Are you sure you want to migrate ${#TABLES_TO_ALTER[@]} table(s) in '${TARGET_DB_FINAL}' to '${TARGET_ENGINE_FINAL}'? [y/N]: " CONFIRM
         if [[ ! "$CONFIRM" =~ ^[Yy]([Ee][Ss])?$ ]]; then
             log_info "Migration aborted by user."

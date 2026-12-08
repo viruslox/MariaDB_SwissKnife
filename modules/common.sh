@@ -42,12 +42,21 @@ _canonicalize_path() {
 # Resolve suite root directory regardless of current working directory (e.g. cron) or symlinks
 COMMON_DIR="$(_resolve_script_dir "${BASH_SOURCE[0]}")"
 SUITE_DIR="${SUITE_DIR:-$(cd -P -- "${COMMON_DIR}/.." && pwd)}"
-DEFAULT_CONFIG_FILE="$(_canonicalize_path "${SUITE_DIR}/config/MariaDB_SwissKnife.conf")"
+
+# Standardized VLX_SwissTools paths:
+# - Hidden config dir:  ~/.VLX_SwissTools/MariaDB_SwissKnife (mode 0700)
+# - Visible data dir:   ~/VLX_SwissTools/MariaDB_SwissKnife  (configurable in .conf)
+VLX_CONF_HOME="${VLX_CONF_HOME:-${HOME}/.VLX_SwissTools}"
+VLX_DATA_HOME="${VLX_DATA_HOME:-${HOME}/VLX_SwissTools}"
+VLX_CONF_DIR="${VLX_CONF_HOME}/MariaDB_SwissKnife"
+VLX_DATA_DIR="${VLX_DATA_HOME}/MariaDB_SwissKnife"
+
+DEFAULT_CONFIG_FILE="$(_canonicalize_path "${VLX_CONF_DIR}/MariaDB_SwissKnife.conf")"
 CONFIG_FILE="$(_canonicalize_path "${MARIADB_SWISSKNIFE_CONF:-${CONFIG_FILE:-${DEFAULT_CONFIG_FILE}}}")"
 
 # Derive default client credentials file adjacent to CONFIG_FILE so external profiles stay isolated
 if [[ "$CONFIG_FILE" == "$DEFAULT_CONFIG_FILE" ]]; then
-    DEFAULT_CLIENT_CNF="${SUITE_DIR}/config/.mariadb-client.cnf"
+    DEFAULT_CLIENT_CNF="${VLX_CONF_DIR}/.mariadb-client.cnf"
 else
     _cfg_dir="$(dirname -- "$CONFIG_FILE")"
     _cfg_base="$(basename -- "$CONFIG_FILE" .conf)"
@@ -149,7 +158,7 @@ self_update() {
     fi
 }
 
-# Ensure essential runtime directories exist with restricted permissions (skipped on external read-only installs)
+# Ensure essential runtime directories exist with restricted permissions (skipped on external custom configs)
 init_suite() {
     local force="${1:-false}"
     if [[ "$force" != "true" && "$CONFIG_FILE" != "$DEFAULT_CONFIG_FILE" ]]; then
@@ -157,17 +166,22 @@ init_suite() {
     fi
     (
         umask 077
-        mkdir -p "${SUITE_DIR}/config"
-        mkdir -p "${SUITE_DIR}/backups"
-        mkdir -p "${SUITE_DIR}/audits"
-        mkdir -p "${SUITE_DIR}/logs"
+        mkdir -p "${VLX_CONF_DIR}"
+        chmod 700 "${VLX_CONF_DIR}" 2>/dev/null || true
+    )
+    mkdir -p "${VLX_DATA_DIR}"
+    (
+        umask 077
+        mkdir -p "${VLX_DATA_DIR}/backups"
+        mkdir -p "${VLX_DATA_DIR}/audits"
+        mkdir -p "${VLX_DATA_DIR}/logs"
     )
 }
 
 # Initialize persistent module log inside LOG_DIR (chmod 600)
 init_module_log() {
     local module_name="$1"
-    local log_dir="${LOG_DIR:-${SUITE_DIR}/logs}"
+    local log_dir="${LOG_DIR:-${VLX_DATA_DIR}/logs}"
     if ( umask 077; mkdir -p "$log_dir" ) 2>/dev/null && [[ -w "$log_dir" ]]; then
         MODULE_LOG_FILE="${log_dir}/${module_name}.log"
         if [[ ! -f "$MODULE_LOG_FILE" ]]; then
@@ -191,7 +205,7 @@ acquire_lock() {
         return 0
     fi
 
-    local lock_dir="${LOG_DIR:-${SUITE_DIR}/logs}"
+    local lock_dir="${LOG_DIR:-${VLX_DATA_DIR}/logs}"
     if ! ( umask 077; mkdir -p "$lock_dir" ) 2>/dev/null || [[ ! -w "$lock_dir" ]]; then
         local uid
         uid="$(id -u)"
@@ -227,7 +241,7 @@ acquire_lock() {
     fi
 }
 
-# Safe interactive prompt reader that handles EOF (Ctrl-D) gracefully under set -e
+# Safe interactive prompt reader that handles EOF (Ctrl-D / cron / non-TTY) by exiting non-zero
 read_prompt() {
     local _rp_prompt="$1"
     local _rp_var_name="$2"
@@ -238,15 +252,15 @@ read_prompt() {
     if [[ "$_rp_secret" == "true" ]]; then
         if ! IFS= read -r -s _rp_input; then
             printf '\n'
-            log_info "Input cancelled (EOF)."
-            exit 0
+            log_err "Input cancelled (EOF / non-interactive stdin)."
+            exit 1
         fi
         printf '\n'
     else
         if ! IFS= read -r _rp_input; then
             printf '\n'
-            log_info "Input cancelled (EOF)."
-            exit 0
+            log_err "Input cancelled (EOF / non-interactive stdin)."
+            exit 1
         fi
     fi
 
@@ -314,7 +328,8 @@ escape_cnf_value() {
     printf '%s' "$val"
 }
 
-# Write a [client] option file atomically and safely (umask 077 prevents world-readable race condition)
+# Write a [client] option file atomically and safely (umask 077 prevents world-readable race condition).
+# Pass $7="true" to back up any pre-existing file to <target>.bak (chmod 600) before overwriting.
 write_client_cnf() {
     local target="$1"
     local user="$2"
@@ -322,6 +337,7 @@ write_client_cnf() {
     local host="$4"
     local port="$5"
     local socket="${6:-}"
+    local backup_existing="${7:-false}"
 
     (
         umask 077
@@ -342,6 +358,10 @@ write_client_cnf() {
             fi
         } > "$tmp_file"
         chmod 600 "$tmp_file"
+        if [[ "$backup_existing" == "true" && -f "$target" ]]; then
+            cp -p "$target" "${target}.bak"
+            chmod 600 "${target}.bak"
+        fi
         mv -f "$tmp_file" "$target"
         trap - EXIT
     )
@@ -391,16 +411,21 @@ read_cnf_value() {
     return 1
 }
 
-# Migrate legacy root-level configuration files into config/ (including old plaintext mariadb.conf)
+# Migrate legacy repo-local configuration files into ~/.VLX_SwissTools/MariaDB_SwissKnife/
+# Supports both old root-level mariadb.conf (including inline credentials) and previous repo config/ layout.
 migrate_legacy_config() {
     if [[ "$CONFIG_FILE" != "$DEFAULT_CONFIG_FILE" || -f "$CONFIG_FILE" ]]; then
         return 0
     fi
 
-    local legacy_conf="${SUITE_DIR}/mariadb.conf"
-    local legacy_cnf="${SUITE_DIR}/.mariadb-client.cnf"
-
-    if [[ ! -f "$legacy_conf" ]]; then
+    local legacy_conf="" legacy_cnf=""
+    if [[ -f "${SUITE_DIR}/config/MariaDB_SwissKnife.conf" ]]; then
+        legacy_conf="${SUITE_DIR}/config/MariaDB_SwissKnife.conf"
+        legacy_cnf="${SUITE_DIR}/config/.mariadb-client.cnf"
+    elif [[ -f "${SUITE_DIR}/mariadb.conf" ]]; then
+        legacy_conf="${SUITE_DIR}/mariadb.conf"
+        legacy_cnf="${SUITE_DIR}/.mariadb-client.cnf"
+    else
         return 0
     fi
 
@@ -425,7 +450,7 @@ migrate_legacy_config() {
             set -e
             MYSQL_USER="" MYSQL_PASSWORD="" MYSQL_HOST="localhost" MYSQL_PORT="3306"
             DATABASE="" MYSQLCONNECT="" MYSQLDUMP="" MYSQLCHECK=""
-            BACKUP_DIR="${SUITE_DIR}/backups" AUDIT_DIR="${SUITE_DIR}/audits" LOG_DIR="${SUITE_DIR}/logs"
+            BACKUP_DIR="${VLX_DATA_DIR}/backups" AUDIT_DIR="${VLX_DATA_DIR}/audits" LOG_DIR="${VLX_DATA_DIR}/logs"
             DB_DUMP_MIN=5 DB_DUMP_EXPIRE=30 BACKUP_INCLUDE_MYSQL_DB="false"
             FRAG_RATIO=0.2 MIN_DATA_FREE=104857600 OPTIMIZE_LOCAL="false"
 
@@ -474,7 +499,7 @@ migrate_legacy_config() {
             fi
             [[ -z "$MYSQLCHECK" ]] && MYSQLCHECK="$(find_binary mariadb-check mysqlcheck || true)"
             umask 077
-            tmp_conf="$(mktemp "${SUITE_DIR}/config/.migrate.XXXXXX")"
+            tmp_conf="$(mktemp "${VLX_CONF_DIR}/.migrate.XXXXXX")"
             {
                 printf '# MariaDB SwissKnife Configuration (migrated from legacy mariadb.conf)\n'
                 printf '# Migrated on %s\n\n' "$(date)"
@@ -508,9 +533,9 @@ migrate_legacy_config() {
     # Rewrite CLIENT_CNF line safely without sed regex/delimiter issues
     local tmp_mig escaped_legacy_cnf
     escaped_legacy_cnf="$(printf '%q' "$legacy_cnf")"
-    tmp_mig="$(umask 077 && mktemp "${SUITE_DIR}/config/.migrate.XXXXXX")"
+    tmp_mig="$(umask 077 && mktemp "${VLX_CONF_DIR}/.migrate.XXXXXX")"
     while IFS= read -r line || [[ -n "$line" ]]; do
-        if [[ "$line" == CLIENT_CNF=* && ( "$line" == *"$legacy_cnf"* || "$line" == *"$escaped_legacy_cnf"* || "$line" == *".mariadb-client.cnf"* && "$line" != *"/config/.mariadb-client.cnf"* ) ]]; then
+        if [[ "$line" == CLIENT_CNF=* && ( "$line" == *"$legacy_cnf"* || "$line" == *"$escaped_legacy_cnf"* || ( "$line" == *".mariadb-client.cnf"* && "$line" != *"$DEFAULT_CLIENT_CNF"* ) ) ]]; then
             printf 'CLIENT_CNF=%q\n' "$DEFAULT_CLIENT_CNF"
         else
             printf '%s\n' "$line"
@@ -546,9 +571,9 @@ load_config() {
 
     # Apply safe defaults for optional parameters
     DATABASE="${DATABASE:-}"
-    BACKUP_DIR="${BACKUP_DIR:-${SUITE_DIR}/backups}"
-    AUDIT_DIR="${AUDIT_DIR:-${SUITE_DIR}/audits}"
-    LOG_DIR="${LOG_DIR:-${SUITE_DIR}/logs}"
+    BACKUP_DIR="${BACKUP_DIR:-${VLX_DATA_DIR}/backups}"
+    AUDIT_DIR="${AUDIT_DIR:-${VLX_DATA_DIR}/audits}"
+    LOG_DIR="${LOG_DIR:-${VLX_DATA_DIR}/logs}"
     DB_DUMP_MIN="${DB_DUMP_MIN:-5}"
     DB_DUMP_EXPIRE="${DB_DUMP_EXPIRE:-30}"
     BACKUP_INCLUDE_MYSQL_DB="${BACKUP_INCLUDE_MYSQL_DB:-false}"

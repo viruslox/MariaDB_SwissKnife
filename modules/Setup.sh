@@ -39,9 +39,9 @@ EXISTING_DATABASE=""
 EXISTING_MYSQLCONNECT=""
 EXISTING_MYSQLDUMP=""
 EXISTING_MYSQLCHECK=""
-EXISTING_BACKUP_DIR="${SUITE_DIR}/backups"
-EXISTING_AUDIT_DIR="${SUITE_DIR}/audits"
-EXISTING_LOG_DIR="${SUITE_DIR}/logs"
+EXISTING_BACKUP_DIR="${VLX_DATA_DIR}/backups"
+EXISTING_AUDIT_DIR="${VLX_DATA_DIR}/audits"
+EXISTING_LOG_DIR="${VLX_DATA_DIR}/logs"
 EXISTING_DB_DUMP_MIN="5"
 EXISTING_DB_DUMP_EXPIRE="30"
 EXISTING_BACKUP_INCLUDE_MYSQL_DB="false"
@@ -185,11 +185,25 @@ get_credentials() {
     if [[ "$MYSQL_HOST" == "localhost" && "$MYSQL_PORT" != "3306" && -z "$MYSQL_SOCKET" ]]; then
         log_warn "Note: MariaDB/MySQL clients ignore port '${MYSQL_PORT}' when host is 'localhost' (Unix socket is used). Use '127.0.0.1' for TCP."
     fi
+
+    local cur_data_base new_data_base=""
+    cur_data_base="$(dirname -- "$EXISTING_BACKUP_DIR")"
+    read_prompt "Data Directory for backups/audits/logs (press Enter for '${cur_data_base}'): " new_data_base
+    if [[ -n "$new_data_base" && "$new_data_base" != "$cur_data_base" ]]; then
+        new_data_base="${new_data_base%/}"
+        EXISTING_BACKUP_DIR="${new_data_base}/backups"
+        EXISTING_AUDIT_DIR="${new_data_base}/audits"
+        EXISTING_LOG_DIR="${new_data_base}/logs"
+    fi
 }
 
 save_configuration() {
     local client_cnf="${EXISTING_CLIENT_CNF:-$DEFAULT_CLIENT_CNF}"
-    write_client_cnf "$client_cnf" "$MYSQL_USER" "$MYSQL_PASSWORD" "$MYSQL_HOST" "$MYSQL_PORT" "$MYSQL_SOCKET"
+    local had_cnf="false" had_conf="false"
+    [[ -f "$client_cnf" ]] && had_cnf="true"
+    [[ -f "$CONFIG_FILE" ]] && had_conf="true"
+
+    write_client_cnf "$client_cnf" "$MYSQL_USER" "$MYSQL_PASSWORD" "$MYSQL_HOST" "$MYSQL_PORT" "$MYSQL_SOCKET" "true"
 
     (
         umask 077
@@ -227,10 +241,20 @@ save_configuration() {
             printf 'LOG_DIR=%q\n' "$EXISTING_LOG_DIR"
         } > "$tmp_conf"
         chmod 600 "$tmp_conf"
+        if [[ -f "$CONFIG_FILE" ]]; then
+            cp -p "$CONFIG_FILE" "${CONFIG_FILE}.bak"
+            chmod 600 "${CONFIG_FILE}.bak"
+        fi
         mv -f "$tmp_conf" "$CONFIG_FILE"
         trap - EXIT
     )
 
+    if [[ "$had_conf" == "true" ]]; then
+        log_info "Previous configuration backed up (chmod 600) to: ${CONFIG_FILE}.bak"
+    fi
+    if [[ "$had_cnf" == "true" ]]; then
+        log_info "Previous credentials backed up (chmod 600) to: ${client_cnf}.bak"
+    fi
     log_info "Configuration saved in: $CONFIG_FILE"
     log_info "Credentials saved (chmod 600) in: $client_cnf"
 }

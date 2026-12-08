@@ -1,7 +1,7 @@
-#!/bin/bash
+#!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=common.sh
 source "${SCRIPT_DIR}/common.sh"
 
@@ -12,8 +12,8 @@ Usage: $(basename "$0") [options]
 Performs a bulk storage engine migration for the target database with a verified pre-migration backup.
 
 Options:
-  --db <name>        Override target database (also configurable via TARGET_DB env var)
-  --engine <name>    Target storage engine (also configurable via TARGET_ENGINE env var; default: InnoDB)
+  --db <name>        Override target database (also via TARGET_DB env var)
+  --engine <name>    Target storage engine (also via TARGET_ENGINE env var; default: InnoDB)
   --dry-run          List tables that would be migrated without taking a backup or running ALTER TABLE (also via DRY_RUN=true)
   --yes              Skip interactive confirmation for non-transactional engines (also via AUTO_YES=true)
   -h, --help         Show this help message
@@ -63,12 +63,11 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-echo "This script performs a bulk storage engine migration for the target database."
-echo "Includes a verified pre-run backup and post-migration statistics analysis."
-
 load_config
 init_module_log "storage_engine"
 require_binaries MYSQLCONNECT MYSQLDUMP
+
+print_header "MariaDB SwissKnife - Storage Engine Migration"
 
 TARGET_DB_FINAL="${CLI_DB:-${TARGET_DB:-$DATABASE}}"
 if [[ -z "$TARGET_DB_FINAL" ]]; then
@@ -76,8 +75,8 @@ if [[ -z "$TARGET_DB_FINAL" ]]; then
     exit 1
 fi
 
-if [[ "$TARGET_DB_FINAL" == *"/"* || "$TARGET_DB_FINAL" == *".."* || "$TARGET_DB_FINAL" == "." ]]; then
-    log_err "Target database name '$TARGET_DB_FINAL' contains unsafe path characters."
+if [[ "$TARGET_DB_FINAL" == *"/"* || "$TARGET_DB_FINAL" == *".."* || "$TARGET_DB_FINAL" == "." || "$TARGET_DB_FINAL" == -* ]]; then
+    log_err "Target database name '$TARGET_DB_FINAL' contains unsafe path or CLI characters."
     exit 1
 fi
 
@@ -90,11 +89,12 @@ if ! check_db_connection "$TARGET_DB_FINAL"; then
 fi
 log_ok "Connected to database '$TARGET_DB_FINAL'."
 
-# Fetch supported storage engines from information_schema.ENGINES (avoids empty-column IFS tab-collapse)
-if ! RAW_ENGINES="$(db_exec -N -B -e "
+# Fetch supported storage engines (exclude destructive/pseudo engines like BLACKHOLE and PERFORMANCE_SCHEMA)
+if ! RAW_ENGINES="$(db_exec -N -B -r -e "
     SELECT ENGINE, SUPPORT, COALESCE(TRANSACTIONS, 'NO')
     FROM information_schema.ENGINES
     WHERE SUPPORT IN ('YES', 'DEFAULT')
+      AND UPPER(ENGINE) NOT IN ('BLACKHOLE', 'PERFORMANCE_SCHEMA', 'FEDERATED', 'MRG_MYISAM', 'SEQUENCE')
     ORDER BY ENGINE;")"; then
     log_err "Failed to query supported storage engines."
     exit 1
@@ -106,11 +106,10 @@ AVAILABLE_LIST=()
 
 while IFS=$'\t' read -r eng support tx; do
     [[ -z "$eng" ]] && continue
-    if [[ "${support^^}" == "YES" || "${support^^}" == "DEFAULT" ]]; then
-        SUPPORTED_ENGINES["${eng,,}"]="$eng"
-        ENGINE_TRANSACTIONS["${eng,,}"]="${tx^^}"
-        AVAILABLE_LIST+=("$eng")
-    fi
+    [[ "$eng" =~ ^[A-Za-z0-9_]+$ ]] || continue
+    SUPPORTED_ENGINES["${eng,,}"]="$eng"
+    ENGINE_TRANSACTIONS["${eng,,}"]="${tx^^}"
+    AVAILABLE_LIST+=("$eng")
 done <<< "$RAW_ENGINES"
 
 if [[ ${#AVAILABLE_LIST[@]} -eq 0 ]]; then
@@ -126,18 +125,25 @@ if [[ -z "$REQUESTED_ENGINE" ]]; then
     REQUESTED_ENGINE="${REQUESTED_ENGINE:-InnoDB}"
 fi
 
+# Validate engine identifier BEFORE indexing associative array (prevents subscript crash/injection)
+if [[ ! "$REQUESTED_ENGINE" =~ ^[A-Za-z0-9_]+$ ]]; then
+    log_err "Storage engine '$REQUESTED_ENGINE' is not a valid engine name."
+    log_info "Supported engines: ${AVAILABLE_LIST[*]}"
+    exit 1
+fi
+
 REQ_LOWER="${REQUESTED_ENGINE,,}"
-if [[ -z "${SUPPORTED_ENGINES[$REQ_LOWER]:-}" ]]; then
+if [[ -z "${SUPPORTED_ENGINES["$REQ_LOWER"]:-}" ]]; then
     log_err "Storage engine '$REQUESTED_ENGINE' is not supported by this server."
     log_info "Supported engines: ${AVAILABLE_LIST[*]}"
     exit 1
 fi
 
-TARGET_ENGINE_FINAL="${SUPPORTED_ENGINES[$REQ_LOWER]}"
+TARGET_ENGINE_FINAL="${SUPPORTED_ENGINES["$REQ_LOWER"]}"
 DB_SQL="$(escape_sql_literal "$TARGET_DB_FINAL")"
 
 # Inspect tables FIRST so we never prompt for confirmation when there is nothing to migrate
-if ! RAW_TABLES="$(db_exec -N -B -e "
+if ! RAW_TABLES="$(db_exec -N -B -r -e "
     SELECT TABLE_NAME, COALESCE(ENGINE, '')
     FROM information_schema.TABLES
     WHERE TABLE_SCHEMA = '${DB_SQL}'
@@ -156,7 +162,7 @@ while IFS=$'\t' read -r TBL CUR_ENG; do
     [[ -z "$TBL" ]] && continue
     TOTAL_TABLES=$((TOTAL_TABLES + 1))
     CUR_LOWER="${CUR_ENG,,}"
-    if [[ -n "$CUR_LOWER" && "${ENGINE_TRANSACTIONS[$CUR_LOWER]:-NO}" != "YES" ]]; then
+    if [[ -n "$CUR_LOWER" && "$CUR_LOWER" =~ ^[A-Za-z0-9_]+$ && "${ENGINE_TRANSACTIONS["$CUR_LOWER"]:-NO}" != "YES" ]]; then
         HAS_NON_TX_SOURCE="true"
     fi
     if [[ "$CUR_LOWER" == "${TARGET_ENGINE_FINAL,,}" ]]; then
@@ -179,21 +185,21 @@ fi
 log_info "Found ${#TABLES_TO_ALTER[@]} table(s) to migrate to '$TARGET_ENGINE_FINAL' (${SKIPPED_COUNT} already on '$TARGET_ENGINE_FINAL')."
 
 # Warn and ask confirmation when migrating to a non-transactional engine (checks both local and cross-DB FKs)
-if [[ "${ENGINE_TRANSACTIONS[$REQ_LOWER]}" != "YES" ]]; then
-    FK_COUNT="$(db_exec -N -B -e "
+if [[ "${ENGINE_TRANSACTIONS["$REQ_LOWER"]}" != "YES" ]]; then
+    FK_COUNT="$(db_exec -N -B -r -e "
         SELECT COUNT(*)
         FROM information_schema.KEY_COLUMN_USAGE
         WHERE (TABLE_SCHEMA = '${DB_SQL}' OR REFERENCED_TABLE_SCHEMA = '${DB_SQL}')
           AND REFERENCED_TABLE_NAME IS NOT NULL;" 2>/dev/null || echo "0")"
 
     log_warn "Engine '$TARGET_ENGINE_FINAL' does NOT support ACID transactions or Foreign Keys."
-    if [[ "$FK_COUNT" =~ ^[0-9]+$ ]] && (( FK_COUNT > 0 )); then
+    if [[ "$FK_COUNT" =~ ^[0-9]+$ ]] && (( 10#$FK_COUNT > 0 )); then
         log_warn "Found ${FK_COUNT} Foreign Key reference(s) involving '$TARGET_DB_FINAL' (including cross-database FKs) that may block or break migration!"
     fi
     log_warn "Note: modules/Backup.sh uses --single-transaction, which only guarantees consistent dumps on transactional engines (e.g. InnoDB)."
     if ! is_true "$DRY_RUN" && ! is_true "$AUTO_YES"; then
         read_prompt "Are you sure you want to migrate ${#TABLES_TO_ALTER[@]} table(s) in '${TARGET_DB_FINAL}' to '${TARGET_ENGINE_FINAL}'? [y/N]: " CONFIRM
-        if [[ ! "$CONFIRM" =~ ^[Yy]$ ]]; then
+        if [[ ! "$CONFIRM" =~ ^[Yy]([Ee][Ss])?$ ]]; then
             log_info "Migration aborted by user."
             exit 0
         fi
@@ -205,6 +211,7 @@ if is_true "$DRY_RUN"; then
     for TABLE in "${TABLES_TO_ALTER[@]}"; do
         log_detail "- $TABLE"
     done
+    log_success "Storage engine migration dry-run completed (no changes made)."
     exit 0
 fi
 
@@ -219,7 +226,7 @@ ERR_LOG="$(mktemp)"
 cleanup() {
     rm -f "$ERR_LOG" "$TMP_DUMP"
 }
-trap cleanup EXIT
+install_cleanup_trap cleanup
 
 # Choose consistent dump locking mode based on current table engines
 DUMP_LOCK_FLAG="--single-transaction"
@@ -234,11 +241,15 @@ DUMP_RC=0
     umask 077
     "$MYSQLDUMP" --defaults-file="$CLIENT_CNF" \
         "$DUMP_LOCK_FLAG" --routines --triggers --events \
-        --databases "$TARGET_DB_FINAL" > "$TMP_DUMP" 2> "$ERR_LOG"
+        --databases -- "$TARGET_DB_FINAL" > "$TMP_DUMP" 2> "$ERR_LOG"
 ) || DUMP_RC=$?
 
 if [[ "$DUMP_RC" -ne 0 || ! -s "$TMP_DUMP" ]]; then
-    log_err "Pre-migration backup failed (exit code: $DUMP_RC). Aborting without modifying any tables!"
+    if [[ "$DUMP_RC" -eq 0 ]]; then
+        log_err "Pre-migration backup produced an empty file. Aborting without modifying any tables!"
+    else
+        log_err "Pre-migration backup failed (exit code: $DUMP_RC). Aborting without modifying any tables!"
+    fi
     log_err_file "$ERR_LOG"
     exit 1
 fi
@@ -249,7 +260,7 @@ chmod 600 "$DUMP_FILE"
 MY_GZIP="$(find_binary gzip || true)"
 if [[ -n "$MY_GZIP" ]]; then
     GZIP_ERR=""
-    if GZIP_ERR="$("$MY_GZIP" -f "$DUMP_FILE" 2>&1)"; then
+    if GZIP_ERR="$( ( umask 077; "$MY_GZIP" -f "$DUMP_FILE" ) 2>&1 )"; then
         log_ok "Pre-migration backup verified and saved in ${DUMP_FILE}.gz"
     else
         log_err "Failed to compress pre-migration backup '$DUMP_FILE': $GZIP_ERR. Aborting without modifying any tables!"
@@ -279,9 +290,16 @@ done
 
 # Refresh table/index statistics (ALTER TABLE already rebuilds tables, so REPAIR/OPTIMIZE are unnecessary)
 if (( ALTERED_COUNT > 0 )); then
-    if [[ -n "${MYSQLCHECK:-}" && -x "$MYSQLCHECK" ]]; then
+    if [[ -n "${MYSQLCHECK:-}" && -f "$MYSQLCHECK" && -x "$MYSQLCHECK" ]]; then
         log_info "Analyzing updated tables in '$TARGET_DB_FINAL'..."
-        if ! "$MYSQLCHECK" --defaults-file="$CLIENT_CNF" --analyze "$TARGET_DB_FINAL"; then
+        CHECK_RC=0
+        CHECK_OUT="$("$MYSQLCHECK" --defaults-file="$CLIENT_CNF" --analyze -- "$TARGET_DB_FINAL" 2>&1)" || CHECK_RC=$?
+        if [[ -n "$CHECK_OUT" ]]; then
+            while IFS= read -r line; do
+                log_detail "$line"
+            done <<< "$CHECK_OUT"
+        fi
+        if [[ "$CHECK_RC" -ne 0 ]] || grep -qiE '(^|[[:space:]])error([[:space:]]*:|$)' <<< "$CHECK_OUT"; then
             log_warn "Table analysis reported issues."
         fi
     else

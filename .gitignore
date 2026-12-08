@@ -1,8 +1,7 @@
 # Runtime configuration & secrets
-MariaDB_SwissKnife.conf
-mariadb.conf
 *.conf
-.mariadb-client.cnf
+*.cnf
+.*.cnf
 
 # Runtime output directories
 config/
@@ -10,9 +9,12 @@ backups/
 audits/
 logs/
 
-# Generated dumps, reports & logs
+# Generated dumps, reports, temp files & locks
 *.sql
 *.sql.gz
 *.sql.tmp
 *.log
+*.lock
+.mariadb-test.*
+.migrate.*
 Security_Report_*.txt

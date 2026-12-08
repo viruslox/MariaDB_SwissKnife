@@ -94,6 +94,7 @@ set -e
 ! grep -q "DUMP_ARGS:" "$MOCK_LOG" || { echo "Dry-run must not call mysqldump"; exit 1; }
 [[ -f "$TMPDIR/backups/20200101_0200_appdb.sql.gz" ]] || { echo "Dry-run must not delete old backups"; exit 1; }
 grep -q "\[DRY-RUN\]: Would dump 'appdb'" "$TMPDIR/bkp_dry.out" || { echo "Missing dry-run dump message"; exit 1; }
+grep -q "\[DRY-RUN\]: Would delete expired backup for 'appdb': 20200104_0200_appdb.sql.gz" "$TMPDIR/bkp_dry.out" || { echo "Dry-run should account for planned dump in retention prediction"; cat "$TMPDIR/bkp_dry.out"; exit 1; }
 
 # 1. Run from /tmp (cron simulation): verifies --events, skips 'mysql', per-DB retention, HHMM vs HHMMSS ordering, failed-DB protection
 (
@@ -108,7 +109,7 @@ grep -q "\[DRY-RUN\]: Would dump 'appdb'" "$TMPDIR/bkp_dry.out" || { echo "Missi
 
 # Verify --events passed and 'mysql' skipped by default
 grep -q -- "--events" "$MOCK_LOG" || { echo "Missing --events flag in mysqldump"; cat "$MOCK_LOG"; exit 1; }
-! grep -q -- "--databases mysql" "$MOCK_LOG" || { echo "System 'mysql' schema should be skipped by default"; exit 1; }
+! grep -q -- "--databases -- mysql" "$MOCK_LOG" || { echo "System 'mysql' schema should be skipped by default"; exit 1; }
 
 # Verify appdb kept 3 newest: today + 20200105_020030 + 20200105_0200 (and deleted 20200104 & 20200101)
 APPDB_CNT="$(find "$TMPDIR/backups" -maxdepth 1 -name '*_appdb.sql*' | wc -l)"
@@ -132,7 +133,7 @@ grep -q "Got error 1044 for faildb" "$TMPDIR/logs/backup.log" || { echo "mysqldu
     SUITE_DIR="$TMPDIR" MARIADB_SWISSKNIFE_CONF="$TEST_CONF" MOCK_MODE="show_restricted" MOCK_LOG="$MOCK_LOG" \
         "$REPO_DIR/modules/Backup.sh" > "$TMPDIR/bkp_fb.out" 2>&1
 )
-grep -q -- "--databases appdb" "$MOCK_LOG" || { echo "Expected fallback dump of appdb"; cat "$MOCK_LOG"; exit 1; }
+grep -q -- "--databases -- appdb" "$MOCK_LOG" || { echo "Expected fallback dump of appdb"; cat "$MOCK_LOG"; exit 1; }
 
 # 3. Verify connection failure exits non-zero
 (

@@ -80,12 +80,14 @@ MOCK_LOG="$TMPDIR/calls.log"
     cd /tmp
     export SUITE_DIR="$TMPDIR"
 
-    # 1. Invalid engine rejected via --engine
+    # 1. Invalid engine (and unsafe subscript characters) rejected via --engine
     set +e
     MARIADB_SWISSKNIFE_CONF="$TEST_CONF" "$REPO_DIR/modules/StorageEngine.sh" --engine InvalidEngine > "$TMPDIR/s1.out" 2>&1
     RC=$?
+    MARIADB_SWISSKNIFE_CONF="$TEST_CONF" "$REPO_DIR/modules/StorageEngine.sh" --engine 'a]$(id)' > "$TMPDIR/s1b.out" 2>&1
+    RC2=$?
     set -e
-    [[ "$RC" -eq 1 ]] || { echo "Expected exit 1 on invalid engine"; exit 1; }
+    [[ "$RC" -eq 1 && "$RC2" -eq 1 ]] || { echo "Expected exit 1 on invalid/unsafe engine (got $RC, $RC2)"; exit 1; }
 
     # 2. Non-transactional engine (Aria) warns about local/cross-DB FKs and aborts on 'n'
     printf 'Aria\nn\n' | MARIADB_SWISSKNIFE_CONF="$TEST_CONF" "$REPO_DIR/modules/StorageEngine.sh" > "$TMPDIR/s2.out" 2>&1

@@ -1,7 +1,7 @@
-#!/bin/bash
+#!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=common.sh
 source "${SCRIPT_DIR}/common.sh"
 
@@ -10,7 +10,7 @@ usage() {
 Usage: $(basename "$0") [options]
 
 Interactive setup wizard to configure MariaDB/MySQL credentials and suite settings.
-Existing custom settings (retention, paths, thresholds, CLIENT_CNF) are preserved.
+Existing custom settings (binary paths, retention, paths, thresholds, CLIENT_CNF) are preserved.
 
 Options:
   -h, --help    Show this help message
@@ -36,6 +36,9 @@ migrate_legacy_config
 
 # Preserve existing custom settings when re-running Setup.sh
 EXISTING_DATABASE=""
+EXISTING_MYSQLCONNECT=""
+EXISTING_MYSQLDUMP=""
+EXISTING_MYSQLCHECK=""
 EXISTING_BACKUP_DIR="${SUITE_DIR}/backups"
 EXISTING_AUDIT_DIR="${SUITE_DIR}/audits"
 EXISTING_LOG_DIR="${SUITE_DIR}/logs"
@@ -57,6 +60,9 @@ if [[ -f "$CONFIG_FILE" ]]; then
     # shellcheck disable=SC1090
     source "$CONFIG_FILE"
     EXISTING_DATABASE="${DATABASE:-}"
+    EXISTING_MYSQLCONNECT="${MYSQLCONNECT:-}"
+    EXISTING_MYSQLDUMP="${MYSQLDUMP:-}"
+    EXISTING_MYSQLCHECK="${MYSQLCHECK:-}"
     EXISTING_BACKUP_DIR="${BACKUP_DIR:-$EXISTING_BACKUP_DIR}"
     EXISTING_AUDIT_DIR="${AUDIT_DIR:-$EXISTING_AUDIT_DIR}"
     EXISTING_LOG_DIR="${LOG_DIR:-$EXISTING_LOG_DIR}"
@@ -70,33 +76,49 @@ if [[ -f "$CONFIG_FILE" ]]; then
 
     if [[ -f "$EXISTING_CLIENT_CNF" ]]; then
         EXISTING_USER="$(read_cnf_value "$EXISTING_CLIENT_CNF" user || true)"
-        EXISTING_HOST="$(read_cnf_value "$EXISTING_CLIENT_CNF" host || echo "localhost")"
-        EXISTING_PORT="$(read_cnf_value "$EXISTING_CLIENT_CNF" port || echo "3306")"
+        _cnf_host="$(read_cnf_value "$EXISTING_CLIENT_CNF" host || true)"
+        _cnf_port="$(read_cnf_value "$EXISTING_CLIENT_CNF" port || true)"
+        EXISTING_HOST="${_cnf_host:-localhost}"
+        EXISTING_PORT="${_cnf_port:-3306}"
         EXISTING_SOCKET="$(read_cnf_value "$EXISTING_CLIENT_CNF" socket || true)"
+        unset _cnf_host _cnf_port
     fi
 fi
 
 LOG_DIR="$EXISTING_LOG_DIR"
 init_module_log "setup"
 
-echo "This script creates (or updates) the configuration files for your MariaDB/MySQL service."
-echo "Existing custom settings (retention, paths, thresholds) will be preserved."
+print_header "MariaDB SwissKnife - Setup & Configuration"
+echo "This wizard creates (or updates) configuration files for your MariaDB/MySQL service."
+echo "Existing custom settings (binary paths, retention, directories, thresholds) are preserved."
 echo "Press Ctrl-C or Ctrl-D at any prompt to cancel."
 echo ""
 
-# Detect database client binaries (prefers mariadb* over deprecated mysql*)
-MYSQLCONNECT="$(find_binary mariadb mysql || true)"
+# Preserve valid custom binary paths if configured; otherwise detect from PATH (prefers mariadb* over mysql*)
+if [[ -n "$EXISTING_MYSQLCONNECT" && -f "$EXISTING_MYSQLCONNECT" && -x "$EXISTING_MYSQLCONNECT" ]]; then
+    MYSQLCONNECT="$EXISTING_MYSQLCONNECT"
+else
+    MYSQLCONNECT="$(find_binary mariadb mysql || true)"
+fi
 if [[ -z "$MYSQLCONNECT" ]]; then
     log_err "Neither 'mariadb' nor 'mysql' client binary was found in PATH. Aborting."
     exit 1
 fi
 
-MYSQLDUMP="$(find_binary mariadb-dump mysqldump || true)"
+if [[ -n "$EXISTING_MYSQLDUMP" && -f "$EXISTING_MYSQLDUMP" && -x "$EXISTING_MYSQLDUMP" ]]; then
+    MYSQLDUMP="$EXISTING_MYSQLDUMP"
+else
+    MYSQLDUMP="$(find_binary mariadb-dump mysqldump || true)"
+fi
 if [[ -z "$MYSQLDUMP" ]]; then
     log_warn "Neither 'mariadb-dump' nor 'mysqldump' was found. Backup and storage engine modules will require it."
 fi
 
-MYSQLCHECK="$(find_binary mariadb-check mysqlcheck || true)"
+if [[ -n "$EXISTING_MYSQLCHECK" && -f "$EXISTING_MYSQLCHECK" && -x "$EXISTING_MYSQLCHECK" ]]; then
+    MYSQLCHECK="$EXISTING_MYSQLCHECK"
+else
+    MYSQLCHECK="$(find_binary mariadb-check mysqlcheck || true)"
+fi
 if [[ -z "$MYSQLCHECK" ]]; then
     log_warn "Neither 'mariadb-check' nor 'mysqlcheck' was found. Post-migration table analysis will be skipped."
 fi
@@ -107,7 +129,7 @@ cleanup() {
         rm -f "$TMP_CNF"
     fi
 }
-trap cleanup EXIT
+install_cleanup_trap cleanup
 
 get_credentials() {
     while true; do
@@ -123,7 +145,7 @@ get_credentials() {
         log_warn "Database user cannot be empty."
     done
 
-    read_prompt "Database Password for ${MYSQL_USER}: " MYSQL_PASSWORD true
+    read_prompt "Database Password for ${MYSQL_USER} (leave empty for socket/no password): " MYSQL_PASSWORD true
 
     if [[ -n "$EXISTING_DATABASE" ]]; then
         read_prompt "Default Database Name (press Enter for '${EXISTING_DATABASE}', '-' to clear): " DATABASE
@@ -142,7 +164,8 @@ get_credentials() {
     while true; do
         read_prompt "Database Port (press Enter for '${EXISTING_PORT}'): " MYSQL_PORT
         MYSQL_PORT="${MYSQL_PORT:-$EXISTING_PORT}"
-        if [[ "$MYSQL_PORT" =~ ^[0-9]+$ ]] && (( MYSQL_PORT >= 1 && MYSQL_PORT <= 65535 )); then
+        if [[ "$MYSQL_PORT" =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$MYSQL_PORT >= 1 && 10#$MYSQL_PORT <= 65535 )); then
+            MYSQL_PORT=$((10#$MYSQL_PORT))
             break
         fi
         log_warn "Invalid port '$MYSQL_PORT'. Enter a number between 1 and 65535."
@@ -158,6 +181,10 @@ get_credentials() {
     else
         read_prompt "Unix Socket Path (optional, press Enter for client default): " MYSQL_SOCKET
     fi
+
+    if [[ "$MYSQL_HOST" == "localhost" && "$MYSQL_PORT" != "3306" && -z "$MYSQL_SOCKET" ]]; then
+        log_warn "Note: MariaDB/MySQL clients ignore port '${MYSQL_PORT}' when host is 'localhost' (Unix socket is used). Use '127.0.0.1' for TCP."
+    fi
 }
 
 save_configuration() {
@@ -166,7 +193,11 @@ save_configuration() {
 
     (
         umask 077
-        mkdir -p "$(dirname "$CONFIG_FILE")"
+        local cfg_dir tmp_conf
+        cfg_dir="$(dirname -- "$CONFIG_FILE")"
+        mkdir -p "$cfg_dir"
+        tmp_conf="$(mktemp "${cfg_dir}/.mariadb-conf.XXXXXX")"
+        trap 'rm -f "$tmp_conf"' EXIT
         {
             printf '# MariaDB SwissKnife Configuration\n'
             printf '# Updated on %s\n\n' "$(date)"
@@ -194,8 +225,10 @@ save_configuration() {
             printf '# Security Audit & Logs Settings\n'
             printf 'AUDIT_DIR=%q\n' "$EXISTING_AUDIT_DIR"
             printf 'LOG_DIR=%q\n' "$EXISTING_LOG_DIR"
-        } > "$CONFIG_FILE"
-        chmod 600 "$CONFIG_FILE"
+        } > "$tmp_conf"
+        chmod 600 "$tmp_conf"
+        mv -f "$tmp_conf" "$CONFIG_FILE"
+        trap - EXIT
     )
 
     log_info "Configuration saved in: $CONFIG_FILE"
@@ -205,7 +238,7 @@ save_configuration() {
 # Create temporary credentials file in config dir (or /tmp if config dir not yet writable)
 make_temp_cnf() {
     local cfg_dir
-    cfg_dir="$(dirname "$CONFIG_FILE")"
+    cfg_dir="$(dirname -- "$CONFIG_FILE")"
     ( umask 077; mkdir -p "$cfg_dir" ) 2>/dev/null || true
     if [[ -w "$cfg_dir" ]]; then
         ( umask 077; mktemp "${cfg_dir}/.mariadb-test.XXXXXX" )
@@ -217,6 +250,13 @@ make_temp_cnf() {
 # Main loop
 while true; do
     get_credentials
+
+    # Remember entered values so retries don't force retyping everything on a typo
+    EXISTING_USER="$MYSQL_USER"
+    EXISTING_DATABASE="$DATABASE"
+    EXISTING_HOST="$MYSQL_HOST"
+    EXISTING_PORT="$MYSQL_PORT"
+    EXISTING_SOCKET="$MYSQL_SOCKET"
 
     TMP_CNF="$(make_temp_cnf)"
     write_client_cnf "$TMP_CNF" "$MYSQL_USER" "$MYSQL_PASSWORD" "$MYSQL_HOST" "$MYSQL_PORT" "$MYSQL_SOCKET"
@@ -241,10 +281,11 @@ while true; do
             log_warn "No default database configured. modules/Maintenance.sh and modules/StorageEngine.sh require DATABASE (or --db)."
         fi
         save_configuration
+        log_success "Setup completed."
         break
     else
         read_prompt "Do you want to retry? [Y/n]: " REPLY
-        if [[ "$REPLY" =~ ^[Nn]$ ]]; then
+        if [[ "$REPLY" =~ ^[Nn]([Oo])?$ ]]; then
             log_info "Setup aborted by user."
             exit 1
         fi

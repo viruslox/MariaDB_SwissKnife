@@ -1,7 +1,7 @@
-#!/bin/bash
+#!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=common.sh
 source "${SCRIPT_DIR}/common.sh"
 
@@ -12,8 +12,8 @@ Usage: $(basename "$0") [options]
 Performs logical database backups and per-database retention cleanup.
 
 Options:
-  --db <name>   Back up only the specified database (also configurable via TARGET_DB env var)
-  --dry-run     Show which databases would be backed up and which backups would be pruned without making changes
+  --db <name>   Back up only the specified database (also via TARGET_DB env var)
+  --dry-run     Show which databases would be backed up and which backups would be pruned without making changes (also via DRY_RUN=true)
   -h, --help    Show this help message
 EOF
 }
@@ -47,11 +47,11 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-echo "This script performs and maintains logical database backups (all accessible DBs, or a targeted DB)."
-
 load_config
 init_module_log "backup"
 require_binaries MYSQLCONNECT MYSQLDUMP
+
+print_header "MariaDB SwissKnife - Backup Strategy"
 
 if ! is_non_negative_int "$DB_DUMP_MIN"; then
     log_err "Invalid DB_DUMP_MIN value '$DB_DUMP_MIN' (must be a non-negative integer)."
@@ -89,7 +89,7 @@ else
     # Database discovery (skip virtual/system metadata schemas; skip 'mysql' unless BACKUP_INCLUDE_MYSQL_DB=true)
     DB_LIST=()
     RAW_DBS=""
-    if RAW_DBS="$(db_exec -N -B -e "SHOW DATABASES" 2>/dev/null)"; then
+    if RAW_DBS="$(db_exec -N -B -r -e "SHOW DATABASES" 2>/dev/null)"; then
         while IFS= read -r db; do
             [[ -z "$db" ]] && continue
             case "$db" in
@@ -109,6 +109,10 @@ else
 
     if [[ ${#DB_LIST[@]} -eq 0 ]]; then
         if [[ -n "$DATABASE" ]]; then
+            if [[ "$DATABASE" == "mysql" ]] && ! is_true "$BACKUP_INCLUDE_MYSQL_DB"; then
+                log_err "No user databases discovered and configured DATABASE='mysql' is excluded (BACKUP_INCLUDE_MYSQL_DB=false)."
+                exit 1
+            fi
             DB_LIST=("$DATABASE")
         else
             log_err "No databases discovered and no default DATABASE configured in '$CONFIG_FILE'."
@@ -125,21 +129,29 @@ cleanup() {
         rm -f "$ACTIVE_TMP_FILE"
     fi
 }
-trap cleanup EXIT
+install_cleanup_trap cleanup
+
+# Validate that a database key is safe for filenames and Bash associative array subscripts
+is_safe_db_key() {
+    local k="$1"
+    [[ -n "$k" && "$k" != "." && "$k" != -* && "$k" != *"/"* && "$k" != *".."* ]] || return 1
+    [[ "$k" != *"["* && "$k" != *"]"* && "$k" != *'$'* && "$k" != *'`'* && "$k" != *$'\t'* && "$k" != *$'\n'* ]]
+}
 
 declare -A FAILED_DBS=()
+declare -A PLANNED_DBS=()
 HAS_FAILURES=0
 
 # Take dumps (atomic temp file, chmod 600, check exit code, stderr, and non-empty output)
 for DB_NAME in "${DB_LIST[@]}"; do
-    # Guard against path traversal characters in database name
-    if [[ "$DB_NAME" == *"/"* || "$DB_NAME" == *".."* || "$DB_NAME" == "." ]]; then
-        log_err "Skipping database with unsafe filename characters: '$DB_NAME'."
-        FAILED_DBS["$DB_NAME"]=1
+    # Guard against path traversal, leading-dash CLI flag injection, and unsafe characters
+    if ! is_safe_db_key "$DB_NAME"; then
+        log_err "Skipping database with unsafe name characters: '$DB_NAME'."
         HAS_FAILURES=1
         continue
     fi
 
+    PLANNED_DBS["$DB_NAME"]=1
     FILE_NAME="${BACKUP_DIR}/${TIMESTAMP}_${DB_NAME}.sql"
 
     if is_true "$DRY_RUN"; then
@@ -160,7 +172,7 @@ for DB_NAME in "${DB_LIST[@]}"; do
         umask 077
         "$MYSQLDUMP" --defaults-file="$CLIENT_CNF" \
             --single-transaction --routines --triggers --events \
-            --databases "$DB_NAME" > "$TMP_FILE" 2> "$ERR_LOG"
+            --databases -- "$DB_NAME" > "$TMP_FILE" 2> "$ERR_LOG"
     ) || DUMP_RC=$?
 
     if [[ "$DUMP_RC" -eq 0 && -s "$TMP_FILE" ]]; then
@@ -169,7 +181,7 @@ for DB_NAME in "${DB_LIST[@]}"; do
         chmod 600 "$FILE_NAME"
         if [[ -n "$MY_GZIP" ]]; then
             GZIP_ERR=""
-            if GZIP_ERR="$("$MY_GZIP" -f "$FILE_NAME" 2>&1)"; then
+            if GZIP_ERR="$( ( umask 077; "$MY_GZIP" -f "$FILE_NAME" ) 2>&1 )"; then
                 log_ok "$DB_NAME dump saved and compressed: ${FILE_NAME}.gz"
             else
                 log_err "Failed to compress dump '$FILE_NAME': $GZIP_ERR"
@@ -201,11 +213,15 @@ if [[ -d "$BACKUP_DIR" ]]; then
     declare -A DB_ENTRIES=()
 
     while IFS= read -r -d '' FILE_PATH; do
-        FILENAME="$(basename "$FILE_PATH")"
+        FILENAME="$(basename -- "$FILE_PATH")"
         if [[ "$FILENAME" =~ ^([0-9]{8})_([0-9]{4,6})_(.+)\.sql(\.gz)?$ ]]; then
             DATE_PART="${BASH_REMATCH[1]}"
             TIME_PART="${BASH_REMATCH[2]}"
             DB_KEY="${BASH_REMATCH[3]}"
+            if ! is_safe_db_key "$DB_KEY"; then
+                log_warn "Skipping retention for backup with unsafe filename: '$FILENAME'."
+                continue
+            fi
             # If --db/TARGET_DB was set, limit retention scope to that database
             if [[ -n "$TARGET_DB_FINAL" && "$DB_KEY" != "$TARGET_DB_FINAL" ]]; then
                 continue
@@ -215,7 +231,7 @@ if [[ -d "$BACKUP_DIR" ]]; then
                 TIME_PART="${TIME_PART}0"
             done
             ENTRY="${DATE_PART}_${TIME_PART}"$'\t'"${FILENAME}"
-            if [[ -z "${DB_ENTRIES[$DB_KEY]:-}" ]]; then
+            if [[ -z "${DB_ENTRIES["$DB_KEY"]:-}" ]]; then
                 DB_ENTRIES["$DB_KEY"]="$ENTRY"
             else
                 DB_ENTRIES["$DB_KEY"]+=$'\n'"$ENTRY"
@@ -224,47 +240,56 @@ if [[ -d "$BACKUP_DIR" ]]; then
     done < <(find "$BACKUP_DIR" -maxdepth 1 -type f \( -name "*.sql" -o -name "*.sql.gz" \) -print0)
 
     for DB_KEY in "${!DB_ENTRIES[@]}"; do
-        if [[ -n "${FAILED_DBS[$DB_KEY]:-}" ]]; then
+        if [[ -n "${FAILED_DBS["$DB_KEY"]:-}" ]]; then
             log_warn "Skipping retention for '$DB_KEY' because today's dump failed."
             continue
         fi
 
         # Sort newest first by normalized YYYYMMDD_HHMMSS key
-        mapfile -t SORTED_ENTRIES < <(printf '%s\n' "${DB_ENTRIES[$DB_KEY]}" | LC_ALL=C sort -t$'\t' -k1,1r)
+        mapfile -t SORTED_ENTRIES < <(printf '%s\n' "${DB_ENTRIES["$DB_KEY"]}" | LC_ALL=C sort -t$'\t' -k1,1r)
 
-        # Count distinct backup timestamps (so coexisting .sql and .sql.gz of the same run count once)
+        # Count distinct backup timestamps (so coexisting .sql and .sql.gz of the same run count once).
+        # In --dry-run mode, account for the dump that would have been created in this run.
         declare -A SEEN_TS=()
         UNIQUE_TS_COUNT=0
+        if is_true "$DRY_RUN" && [[ -n "${PLANNED_DBS["$DB_KEY"]:-}" ]]; then
+            UNIQUE_TS_COUNT=1
+        fi
         DELETED=0
 
         for ENTRY in "${SORTED_ENTRIES[@]}"; do
             SORT_TS="${ENTRY%%$'\t'*}"
             FILENAME="${ENTRY#*$'\t'}"
 
-            if [[ -z "${SEEN_TS[$SORT_TS]:-}" ]]; then
+            if [[ -z "${SEEN_TS["$SORT_TS"]:-}" ]]; then
                 SEEN_TS["$SORT_TS"]=1
                 UNIQUE_TS_COUNT=$((UNIQUE_TS_COUNT + 1))
             fi
 
             # Always preserve the DB_DUMP_MIN most recent backup timestamps
-            if (( UNIQUE_TS_COUNT <= DB_DUMP_MIN )); then
+            if (( UNIQUE_TS_COUNT <= 10#$DB_DUMP_MIN )); then
                 continue
             fi
 
             FILE_DATE_STR="${SORT_TS%%_*}"
-            if [[ "$FILE_DATE_STR" =~ ^[0-9]{8}$ && "$FILE_DATE_STR" < "$CUTOFF_DATE" ]]; then
+            if (( 10#$FILE_DATE_STR < 10#$CUTOFF_DATE )); then
                 if is_true "$DRY_RUN"; then
                     log_info "[DRY-RUN]: Would delete expired backup for '$DB_KEY': $FILENAME"
+                    DELETED=$((DELETED + 1))
                 else
                     log_info "Deleting expired backup for '$DB_KEY': $FILENAME"
-                    rm -f -- "${BACKUP_DIR}/${FILENAME}"
+                    if rm -f -- "${BACKUP_DIR}/${FILENAME}"; then
+                        DELETED=$((DELETED + 1))
+                    else
+                        log_err "Failed to delete expired backup '${BACKUP_DIR}/${FILENAME}'."
+                        HAS_FAILURES=1
+                    fi
                 fi
-                DELETED=$((DELETED + 1))
             fi
         done
         unset SEEN_TS
 
-        if (( UNIQUE_TS_COUNT <= DB_DUMP_MIN )); then
+        if (( UNIQUE_TS_COUNT <= 10#$DB_DUMP_MIN )); then
             log_info "Retention skipped for '$DB_KEY': $UNIQUE_TS_COUNT backup(s) <= minimum ($DB_DUMP_MIN)."
         elif (( DELETED == 0 )); then
             log_info "No expired backups to delete for '$DB_KEY' (total: $UNIQUE_TS_COUNT, cutoff: $CUTOFF_DATE)."

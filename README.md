@@ -1,17 +1,24 @@
 # MariaDB SwissKnife
 
-A comprehensive Bash suite for managing MariaDB/MySQL instances.
+Part of the **SwissKnife** operations suite — a comprehensive Bash toolset for managing MariaDB and MySQL instances.
 Designed for **User-Space** usage (no root required), centralized configuration, and **Cron** automation.
 
 ## Features
 
-* **Interactive Main Menu**: Single entry point (`MariaDB_SwissKnife.sh`) with safe self-update support (`update` via `git pull --ff-only`).
-* **Isolated & Secure Credentials**: Credentials are stored in `config/.mariadb-client.cnf` (`chmod 600`) and passed via `--defaults-file`, completely isolated from `~/.my.cnf` and never exposed in `ps aux`. Config permissions are checked before sourcing.
-* **Automated Backups**: Atomic logical dumps (`--single-transaction --routines --triggers --events`), `flock` concurrency protection, optional `gzip` compression, and safe per-database retention policies.
+* **Interactive Main Menu**: Unified entry point (`MariaDB_SwissKnife.sh`) with safe self-update support (`update` via `git pull --ff-only`).
+* **Isolated & Secure Credentials**: Credentials are stored in `config/.mariadb-client.cnf` (or adjacent `.<profile>.cnf` for external configs) with `0600` permissions and passed via `--defaults-file`, completely isolated from `~/.my.cnf` and never exposed in `ps aux`. Config ownership and permissions are verified (fail-closed) before sourcing.
+* **Automated Backups**: Atomic logical dumps (`--single-transaction --routines --triggers --events`), `flock` concurrency protection, automatic `gzip` compression when available (under `umask 077`), and safe per-database retention policies with `--dry-run` prediction.
 * **Maintenance**: Detection of missing Primary Keys and conditional `OPTIMIZE TABLE` (or `OPTIMIZE LOCAL TABLE`) with `--dry-run`, `flock` protection, MySQL 8+ stats cache bypass, and `innodb_file_per_table` awareness.
-* **Security Audits**: Version-aware read-only audits for MariaDB 10.4+ (`mysql.global_priv` incl. dual-auth), MySQL 8+ (`mysql.global_grants`), and server hardening (`have_ssl`, `require_secure_transport`, `local_infile`, `bind_address`), generating `0600` reports with optional `--strict` exit code.
-* **Storage Engine Migration**: Validated bulk engine conversion (default `InnoDB`) using `information_schema.ENGINES`, cross-DB Foreign Key checks, consistent pre-migration backups in `backups/pre_migration/`, and `--dry-run`/`--yes` automation flags.
-* **Persistent Module Logging**: All modules log timestamped activity inside `logs/` (`chmod 600`).
+* **Security Audits**: Version-aware read-only audits for MariaDB 10.4+ (`mysql.global_priv`, including dual-auth), MySQL 8+ (`mysql.global_grants`), and server hardening (`have_ssl`, `require_secure_transport`, `local_infile`, `bind_address` including empty-default/`skip_networking`), generating `0600` reports with optional `--strict` exit code (`2` on findings).
+* **Storage Engine Migration**: Validated bulk engine conversion (default `InnoDB`) using `information_schema.ENGINES` (excluding destructive/pseudo engines such as `BLACKHOLE`), cross-DB Foreign Key checks, consistent pre-migration backups in `backups/pre_migration/`, and `--dry-run`/`--yes` automation flags.
+* **Persistent Module Logging**: All functional modules log timestamped activity inside `logs/` (`chmod 600`).
+
+## Requirements
+
+* `bash` (4.4+)
+* `mariadb-client` (or `mysql-client`, providing `mariadb`/`mysql`, `mariadb-dump`/`mysqldump`, and optionally `mariadb-check`/`mysqlcheck`)
+* Standard utilities: `awk`, `cksum`, `find`, `grep`, `mktemp`, `sed`, `sort`, GNU `date`, `stat`
+* Optional utilities: `flock` (concurrency locking), `gzip` (automatic backup compression), `git` (self-update)
 
 ## Installation
 
@@ -25,53 +32,78 @@ Designed for **User-Space** usage (no root required), centralized configuration,
    ```bash
    ./MariaDB_SwissKnife.sh
    ```
-   Select **1. Setup & Configuration** to detect binaries, verify credentials, and create `config/MariaDB_SwissKnife.conf`. Re-running setup preserves existing custom paths, retention settings, and thresholds.
+   Select **1) Setup & Configuration** to detect client binaries, verify credentials, and create `config/MariaDB_SwissKnife.conf`. Re-running setup preserves existing custom binary paths, directories, retention settings, and thresholds.
 
 ## Usage
 
-### Main Menu
+### Interactive Menu
 
-The primary entry point is `MariaDB_SwissKnife.sh`:
+Launch the primary entry point without arguments:
 
 ```bash
 ./MariaDB_SwissKnife.sh
 ```
 
-From here, you can access all modules:
-* **Setup & Configuration** (`modules/Setup.sh`): Detect client binaries, verify connectivity, and write `config/MariaDB_SwissKnife.conf` + `config/.mariadb-client.cnf` (supports optional Unix socket path and `-h`/`--help`).
-* **Backup Strategy** (`modules/Backup.sh`): Run logical dumps with per-database retention (`DB_DUMP_MIN`, default `5`; `DB_DUMP_EXPIRE`, default `30` days; `BACKUP_INCLUDE_MYSQL_DB`, default `false`). Supports `--db <name>`, `--dry-run`, and `-h`/`--help`.
-* **Maintenance Tasks** (`modules/Maintenance.sh`): Check missing Primary Keys and optimize fragmented tables (`FRAG_RATIO`, default `0.2` of total allocated space; `MIN_DATA_FREE`, default `100MB`). Supports `--db <name>`, `--dry-run`, and `--local`.
+```text
+================================================
+  MariaDB SwissKnife - Main Menu
+================================================
+  1) Setup & Configuration
+  2) Backup Strategy
+  3) Maintenance Tasks
+  4) Security Audit
+  5) Storage Engine Migration
+  6) Update Suite (git pull --ff-only)
+  q) Exit
+================================================
+```
+
+Available modules:
+* **Setup & Configuration** (`modules/Setup.sh`): Detect/preserve client binaries, verify connectivity, and write `config/MariaDB_SwissKnife.conf` + `config/.mariadb-client.cnf` (supports optional Unix socket path).
+* **Backup Strategy** (`modules/Backup.sh`): Run logical dumps with per-database retention (`DB_DUMP_MIN`, default `5`; `DB_DUMP_EXPIRE`, default `30` days; `BACKUP_INCLUDE_MYSQL_DB`, default `false`). Supports `--db <name>` and `--dry-run`.
+* **Maintenance Tasks** (`modules/Maintenance.sh`): Check missing Primary Keys and optimize fragmented tables (`FRAG_RATIO` in `[0, 1)`, default `0.2`; `MIN_DATA_FREE` in **bytes**, default `104857600` = 100 MB; `OPTIMIZE_LOCAL`, default `false`). Supports `--db <name>`, `--dry-run`, and `--local`.
 * **Security Audit** (`modules/Security.sh`): Generate `0600` security audit reports in `audits/`. Supports `--strict` (exit code `2` on findings).
 * **Storage Engine Migration** (`modules/StorageEngine.sh`): Convert tables to a validated engine (default `InnoDB`) after a verified pre-migration backup in `backups/pre_migration/`. Supports `--db <name>`, `--engine <name>`, `--dry-run`, and `--yes`.
 
-### Updating
+### CLI & Automation
 
-To update the tool to the latest version:
+The main entry point and every module support `-h` / `--help`:
 
 ```bash
-./MariaDB_SwissKnife.sh update
+./MariaDB_SwissKnife.sh help
+./modules/Backup.sh --help
+./modules/Maintenance.sh --help
+./modules/Security.sh --help
+./modules/StorageEngine.sh --help
+./modules/Setup.sh --help
 ```
 
-### Automation (Cron & Non-Interactive Mode)
-
-All modules resolve paths relative to the suite directory automatically, log persistently to `logs/<module>.log` (`chmod 600`), and write-heavy modules (`Backup.sh`, `Maintenance.sh`, `StorageEngine.sh`) guard against overlapping runs with per-config `flock` locks. Because modules already log to `logs/`, you can discard or keep cron output as preferred:
+All modules resolve paths relative to the suite directory automatically, log persistently to `logs/<module>.log` (`chmod 600`), and write-heavy modules (`Backup.sh`, `Maintenance.sh`, `StorageEngine.sh`) guard against overlapping runs with per-config `flock` locks:
 
 ```cron
-# Daily Backup at 02:00 AM (module logs to logs/backup.log)
+# Daily Backup at 02:00 AM (logs to logs/backup.log)
 0 2 * * * /path/to/MariaDB_SwissKnife/modules/Backup.sh >/dev/null
 
-# Weekly Maintenance (Sunday at 04:00 AM, module logs to logs/maintenance.log)
+# Weekly Maintenance (Sunday at 04:00 AM, logs to logs/maintenance.log)
 0 4 * * 0 /path/to/MariaDB_SwissKnife/modules/Maintenance.sh --local >/dev/null
 ```
 
-Modules also accept overrides for external configs and target databases:
+Modules also accept external profile configs (creating an adjacent `.<name>.cnf` credentials file) and environment overrides (`MARIADB_SWISSKNIFE_CONF`, `TARGET_DB`, `TARGET_ENGINE`, `DRY_RUN`, `AUTO_YES`, `STRICT_MODE`):
 
 ```bash
-MARIADB_SWISSKNIFE_CONF=/etc/mariadb-swissknife/prod.conf ./modules/Setup.sh
+MARIADB_SWISSKNIFE_CONF="$HOME/.config/mariadb-swissknife/prod.conf" ./modules/Setup.sh
 ./modules/Backup.sh --db appdb --dry-run
 ./modules/Maintenance.sh --db appdb --dry-run
 ./modules/StorageEngine.sh --db appdb --engine InnoDB --dry-run
 ./modules/Security.sh --strict
+```
+
+### Updating
+
+Update to the latest version via `git pull --ff-only` (from CLI or main menu option `6`):
+
+```bash
+./MariaDB_SwissKnife.sh update
 ```
 
 ## Running Tests
@@ -80,19 +112,15 @@ MARIADB_SWISSKNIFE_CONF=/etc/mariadb-swissknife/prod.conf ./modules/Setup.sh
 ./tests/run_tests.sh
 ```
 
-## Requirements
-
-* `bash` (4.4+)
-* `mariadb-client` (or `mysql-client`, providing `mariadb`/`mysql`, `mariadb-dump`/`mysqldump`, and optionally `mariadb-check`/`mysqlcheck`)
-* Standard utilities: `find`, `cksum`, `awk`, GNU `date`, GNU `stat`, `flock` (optional, for concurrency locking), `gzip` (optional, for compressed backups), `git` (for self-update)
-
 ## Directory Structure
+
+Runtime directories are created on demand with restricted (`0700`) permissions:
 
 ```text
 MariaDB_SwissKnife/
 ├── MariaDB_SwissKnife.sh       # Main menu & CLI entrypoint
-├── modules/                    # Functional modules and shared helpers
-│   ├── common.sh               # Shared library (mode 644, sourced only)
+├── modules/                    # Functional modules and shared library
+│   ├── common.sh               # Shared helpers (mode 644, sourced only)
 │   ├── Setup.sh
 │   ├── Backup.sh
 │   ├── Maintenance.sh
@@ -114,8 +142,8 @@ MariaDB_SwissKnife/
 
 ## License
 
-This project is licensed under the GNU General Public License v3.0 — see the [LICENSE](LICENSE) file for details.
+This project is licensed under the GNU General Public License v3.0 (GPLv3) — see the [LICENSE](LICENSE) file for details.
 
 ## Disclaimer
 
-These scripts are provided "as is" without warranty of any kind. Always test on a staging environment before running maintenance or migration operations on production databases.
+These scripts are provided "as is" without warranty of any kind. Always test on a staging environment before running maintenance, backup, or migration operations on production databases.

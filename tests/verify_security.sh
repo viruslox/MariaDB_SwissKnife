@@ -79,14 +79,20 @@ elif [[ "$SQL" == *"information_schema.COLUMNS"* ]]; then
     else
         printf 'user\nhost\npassword\nauthentication_string\nplugin\naccount_locked\nis_role\nsuper_priv\ngrant_priv\n'
     fi
-elif [[ "$SQL" == *"SHOW VARIABLES LIKE 'have_ssl'"* ]]; then
+elif [[ "$SQL" == *"Variable_name = 'have_ssl'"* ]]; then
     printf 'have_ssl\t%s\n' "${MOCK_SSL:-YES}"
-elif [[ "$SQL" == *"SHOW VARIABLES LIKE 'require_secure_transport'"* ]]; then
+elif [[ "$SQL" == *"Variable_name = 'require_secure_transport'"* ]]; then
     printf 'require_secure_transport\t%s\n' "${MOCK_REQ_TLS:-ON}"
-elif [[ "$SQL" == *"SHOW VARIABLES LIKE 'local_infile'"* ]]; then
+elif [[ "$SQL" == *"Variable_name = 'local_infile'"* ]]; then
     printf 'local_infile\t%s\n' "${MOCK_LOCAL_INFILE:-OFF}"
-elif [[ "$SQL" == *"SHOW VARIABLES LIKE 'bind_address'"* ]]; then
-    printf 'bind_address\t%s\n' "${MOCK_BIND:-127.0.0.1}"
+elif [[ "$SQL" == *"Variable_name = 'bind_address'"* ]]; then
+    if [[ "${MOCK_BIND_EMPTY:-0}" == "1" ]]; then
+        printf 'bind_address\t\n'
+    else
+        printf 'bind_address\t%s\n' "${MOCK_BIND:-127.0.0.1}"
+    fi
+elif [[ "$SQL" == *"Variable_name = 'skip_networking'"* ]]; then
+    printf 'skip_networking\t%s\n' "${MOCK_SKIP_NET:-OFF}"
 elif [[ "$SQL" == *"FROM mysql.global_priv"* ]]; then
     # Enforce MariaDB 10.4+ JSON boolean 'true' check AND auth_or[1] coverage
     if [[ "$SQL" != *"'true'"* || "$SQL" != *"auth_or[1]"* ]]; then
@@ -149,7 +155,7 @@ EOF
     grep -q "local_infile is enabled" "$FIND_REPORT" || { echo "Missing local_infile finding"; exit 1; }
     grep -q "bind_address=127.0.0.1, 0.0.0.0" "$FIND_REPORT" || { echo "Missing comma-separated bind_address finding"; cat "$FIND_REPORT"; exit 1; }
 
-    # 3b. SHOW VARIABLES failure must report STATUS: ERROR (never false PASS!) and exit 1
+    # 3b. SHOW VARIABLES failure must report STATUS: ERROR with real non-zero exit code (never exit code: 0 or false PASS!)
     set +e
     MARIADB_SWISSKNIFE_CONF="$TEST_CONF" MOCK_MODE="var_error" \
         "$REPO_DIR/modules/Security.sh" > "$TMPDIR/sec_varerr.out" 2>&1
@@ -157,8 +163,18 @@ EOF
     set -e
     [[ "$RC" -eq 1 ]] || { echo "Expected exit 1 on SHOW VARIABLES failure, got $RC"; exit 1; }
     VARERR_REPORT="$(ls -1t "$TMPDIR/audits"/Security_Report_*.txt | head -n 1)"
-    grep -q "STATUS: ERROR - Failed to query server variable local_infile" "$VARERR_REPORT" || { echo "Expected STATUS: ERROR for local_infile"; cat "$VARERR_REPORT"; exit 1; }
-    grep -q "STATUS: ERROR - Failed to query server variable bind_address" "$VARERR_REPORT" || { echo "Expected STATUS: ERROR for bind_address"; cat "$VARERR_REPORT"; exit 1; }
+    grep -q "STATUS: ERROR - Failed to query server variable local_infile (exit code: 1)" "$VARERR_REPORT" || { echo "Expected STATUS: ERROR with exit code 1 for local_infile"; cat "$VARERR_REPORT"; exit 1; }
+    grep -q "STATUS: ERROR - Failed to query server variable bind_address (exit code: 1)" "$VARERR_REPORT" || { echo "Expected STATUS: ERROR with exit code 1 for bind_address"; cat "$VARERR_REPORT"; exit 1; }
+
+    # 3c. Empty bind_address (MariaDB default) with skip_networking=OFF must report FAILED (not false PASS!)
+    set +e
+    MARIADB_SWISSKNIFE_CONF="$TEST_CONF" MOCK_FLAVOR="mariadb" MOCK_BIND_EMPTY=1 MOCK_SKIP_NET=OFF \
+        "$REPO_DIR/modules/Security.sh" --strict > "$TMPDIR/sec_empty_bind.out" 2>&1
+    RC=$?
+    set -e
+    [[ "$RC" -eq 2 ]] || { echo "Expected exit 2 on empty bind_address with skip_networking=OFF, got $RC"; cat "$TMPDIR/sec_empty_bind.out"; exit 1; }
+    EB_REPORT="$(ls -1t "$TMPDIR/audits"/Security_Report_*.txt | head -n 1)"
+    grep -q "bind_address is empty/unspecified" "$EB_REPORT" || { echo "Expected empty bind_address finding"; cat "$EB_REPORT"; exit 1; }
 
     # 4. MySQL 8 dynamic privilege finding detected
     set +e

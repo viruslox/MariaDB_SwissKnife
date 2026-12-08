@@ -1,7 +1,7 @@
-#!/bin/bash
+#!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=common.sh
 source "${SCRIPT_DIR}/common.sh"
 
@@ -36,11 +36,11 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-echo "This script performs a read-only security audit on MariaDB/MySQL users, privileges, and server hardening settings."
-
 load_config
 init_module_log "security"
 require_binaries MYSQLCONNECT
+
+print_header "MariaDB SwissKnife - Security Audit"
 
 # 1. Verify basic connectivity first (distinguish connection errors from missing admin privileges)
 if ! check_db_connection; then
@@ -50,15 +50,14 @@ fi
 # 2. Verify privilege to inspect mysql.user
 if ! db_exec -e "SELECT 1 FROM mysql.user LIMIT 1" >/dev/null 2>&1; then
     log_err "The DB user does not have permission to read 'mysql.user' (admin privileges required)."
-    echo "RECOMMENDATION: Run the official hardening tool as root:"
-    echo "  mariadb-secure-installation  (or mysql_secure_installation)"
+    log_info "RECOMMENDATION: Run the official hardening tool as root: mariadb-secure-installation (or mysql_secure_installation)"
     exit 1
 fi
 
 # 3. Detect server version, schema tables, and available columns in mysql.user
-SERVER_VERSION="$(db_exec -N -B -e "SELECT VERSION()" 2>/dev/null || echo "unknown")"
+SERVER_VERSION="$(db_exec -N -B -r -e "SELECT VERSION()" 2>/dev/null || echo "unknown")"
 
-if ! RAW_COLS="$(db_exec -N -B -e "
+if ! RAW_COLS="$(db_exec -N -B -r -e "
     SELECT LOWER(COLUMN_NAME)
     FROM information_schema.COLUMNS
     WHERE TABLE_SCHEMA = 'mysql'
@@ -73,20 +72,20 @@ while IFS= read -r col; do
 done <<< "$RAW_COLS"
 
 HAS_GLOBAL_PRIV="false"
-if db_exec -N -B -e "SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'mysql' AND TABLE_NAME = 'global_priv';" 2>/dev/null | grep -q '^1$'; then
+if db_exec -N -B -r -e "SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'mysql' AND TABLE_NAME = 'global_priv';" 2>/dev/null | grep -q '^1$'; then
     if db_exec -e "SELECT 1 FROM mysql.global_priv LIMIT 1" >/dev/null 2>&1; then
         HAS_GLOBAL_PRIV="true"
     fi
 fi
 
 HAS_GLOBAL_GRANTS="false"
-if db_exec -N -B -e "SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'mysql' AND TABLE_NAME = 'global_grants';" 2>/dev/null | grep -q '^1$'; then
+if db_exec -N -B -r -e "SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'mysql' AND TABLE_NAME = 'global_grants';" 2>/dev/null | grep -q '^1$'; then
     if db_exec -e "SELECT 1 FROM mysql.global_grants LIMIT 1" >/dev/null 2>&1; then
         HAS_GLOBAL_GRANTS="true"
     fi
 fi
 
-EXTERNAL_PLUGINS="'unix_socket', 'socket', 'auth_socket', 'pam', 'gssapi', 'mysql_no_login'"
+EXTERNAL_PLUGINS="'unix_socket', 'socket', 'auth_socket', 'pam', 'gssapi', 'mysql_no_login', 'authentication_ldap_sasl', 'authentication_ldap_simple', 'authentication_kerberos', 'authentication_oci', 'authentication_iam', 'aws_authentication'"
 
 # Build version-accurate empty-password query
 if [[ "$HAS_GLOBAL_PRIV" == "true" ]]; then
@@ -171,6 +170,9 @@ fi
 ( umask 077; mkdir -p "$AUDIT_DIR" )
 TIMESTAMP="$(date +%Y%m%d_%H%M%S)"
 REPORT_FILE="${AUDIT_DIR}/Security_Report_${TIMESTAMP}.txt"
+if [[ -e "$REPORT_FILE" ]]; then
+    REPORT_FILE="${AUDIT_DIR}/Security_Report_${TIMESTAMP}_$$.txt"
+fi
 
 log_info "Creating security report: $REPORT_FILE"
 
@@ -180,7 +182,7 @@ ERR_LOG="$(mktemp)"
 cleanup() {
     rm -f "$ERR_LOG"
 }
-trap cleanup EXIT
+install_cleanup_trap cleanup
 
 # Helper: execute a tabular check query, distinguish query errors from PASS, and format output
 run_check() {
@@ -192,7 +194,6 @@ run_check() {
 
     local rc=0
     local out=""
-    : > "$ERR_LOG"
 
     out="$(db_exec -t -e "$query" 2>"$ERR_LOG")" || rc=$?
 
@@ -221,9 +222,8 @@ fetch_server_var() {
     local var_name="$1"
     local __out_var="$2"
     local row="" rc=0
-    : > "$ERR_LOG"
 
-    row="$(db_exec -N -B -e "SHOW VARIABLES LIKE '${var_name}';" 2>"$ERR_LOG")" || rc=$?
+    row="$(db_exec -N -B -r -e "SHOW VARIABLES WHERE Variable_name = '${var_name}';" 2>"$ERR_LOG")" || rc=$?
     if [[ "$rc" -ne 0 ]]; then
         printf -v "$__out_var" '%s' ""
         return "$rc"
@@ -248,7 +248,7 @@ report_var_error() {
     AUDIT_ERRORS=$((AUDIT_ERRORS + 1))
 }
 
-# Check if comma-separated bind_address exposes any wildcard interface (0.0.0.0, *, ::)
+# Check if comma-separated bind_address exposes any wildcard interface (0.0.0.0, *, ::, [::], ::0)
 is_wildcard_bind_address() {
     local raw="$1"
     local addr trimmed
@@ -256,9 +256,11 @@ is_wildcard_bind_address() {
     IFS=',' read -r -a addrs <<< "$raw"
     for addr in "${addrs[@]}"; do
         trimmed="$(_trim_ws "$addr")"
-        if [[ "$trimmed" == "0.0.0.0" || "$trimmed" == "*" || "$trimmed" == "::" ]]; then
-            return 0
-        fi
+        case "$trimmed" in
+            "0.0.0.0"|"*"|"::"|"[::]"|"::0"|"0:0:0:0:0:0:0:0")
+                return 0
+                ;;
+        esac
     done
     return 1
 }
@@ -318,19 +320,20 @@ is_wildcard_bind_address() {
             "Restrict accounts with dynamic admin grants to specific hosts or subnets."
     fi
 
-    # Server-level hardening checks (errors produce STATUS: ERROR, never false PASS)
+    # Server-level hardening checks (capture real non-zero exit codes; errors produce STATUS: ERROR, never false PASS)
     printf '[INFO]: Checking server TLS/SSL configuration\n'
     HAVE_SSL=""
     REQ_TLS=""
-    VAR_RC=0
-    if ! fetch_server_var "have_ssl" HAVE_SSL; then
-        VAR_RC=$?
-        report_var_error "have_ssl" "$VAR_RC"
-    elif ! fetch_server_var "require_secure_transport" REQ_TLS; then
-        VAR_RC=$?
-        report_var_error "require_secure_transport" "$VAR_RC"
+    SSL_RC=0
+    fetch_server_var "have_ssl" HAVE_SSL || SSL_RC=$?
+    if (( SSL_RC != 0 )); then
+        report_var_error "have_ssl" "$SSL_RC"
     else
-        if [[ "${HAVE_SSL^^}" == "YES" ]]; then
+        TLS_RC=0
+        fetch_server_var "require_secure_transport" REQ_TLS || TLS_RC=$?
+        if (( TLS_RC != 0 )); then
+            report_var_error "require_secure_transport" "$TLS_RC"
+        elif [[ "${HAVE_SSL^^}" == "YES" ]]; then
             if [[ "${REQ_TLS^^}" == "ON" || "$REQ_TLS" == "1" ]]; then
                 printf 'STATUS: PASS (TLS/SSL enabled and require_secure_transport=ON)\n\n'
             else
@@ -347,8 +350,10 @@ is_wildcard_bind_address() {
 
     printf '[INFO]: Checking local_infile setting\n'
     LOCAL_INFILE=""
-    if ! fetch_server_var "local_infile" LOCAL_INFILE; then
-        report_var_error "local_infile" "$?"
+    LI_RC=0
+    fetch_server_var "local_infile" LOCAL_INFILE || LI_RC=$?
+    if (( LI_RC != 0 )); then
+        report_var_error "local_infile" "$LI_RC"
     elif [[ "${LOCAL_INFILE^^}" == "ON" || "$LOCAL_INFILE" == "1" ]]; then
         printf 'STATUS: FAILED - local_infile is enabled (%s)\n' "$LOCAL_INFILE"
         printf 'Recommendation: Set local_infile = OFF in server configuration unless strictly required.\n\n'
@@ -359,14 +364,30 @@ is_wildcard_bind_address() {
 
     printf '[INFO]: Checking bind_address exposure\n'
     BIND_ADDR=""
-    if ! fetch_server_var "bind_address" BIND_ADDR; then
-        report_var_error "bind_address" "$?"
-    elif [[ -n "$BIND_ADDR" ]] && is_wildcard_bind_address "$BIND_ADDR"; then
+    BA_RC=0
+    fetch_server_var "bind_address" BIND_ADDR || BA_RC=$?
+    if (( BA_RC != 0 )); then
+        report_var_error "bind_address" "$BA_RC"
+    elif [[ -z "$BIND_ADDR" ]]; then
+        # On MariaDB, an empty bind_address listens on all interfaces unless skip_networking=ON
+        SKIP_NET=""
+        SN_RC=0
+        fetch_server_var "skip_networking" SKIP_NET || SN_RC=$?
+        if (( SN_RC != 0 )); then
+            report_var_error "skip_networking" "$SN_RC"
+        elif [[ "${SKIP_NET^^}" == "ON" || "$SKIP_NET" == "1" ]]; then
+            printf 'STATUS: PASS (skip_networking=%s; TCP networking disabled)\n\n' "$SKIP_NET"
+        else
+            printf 'STATUS: FAILED - bind_address is empty/unspecified (server listens on all interfaces)\n'
+            printf 'Recommendation: Set bind_address = 127.0.0.1 (or a dedicated private interface) and enforce firewall rules.\n\n'
+            AUDIT_FINDINGS=$((AUDIT_FINDINGS + 1))
+        fi
+    elif is_wildcard_bind_address "$BIND_ADDR"; then
         printf 'STATUS: FAILED - Server listens on all interfaces (bind_address=%s)\n' "$BIND_ADDR"
         printf 'Recommendation: Bind to 127.0.0.1 or a dedicated private interface and enforce firewall rules.\n\n'
         AUDIT_FINDINGS=$((AUDIT_FINDINGS + 1))
     else
-        printf 'STATUS: PASS (bind_address=%s)\n\n' "${BIND_ADDR:-unspecified}"
+        printf 'STATUS: PASS (bind_address=%s)\n\n' "$BIND_ADDR"
     fi
 
     printf 'Summary: %d finding(s), %d query error(s).\n' "$AUDIT_FINDINGS" "$AUDIT_ERRORS"
